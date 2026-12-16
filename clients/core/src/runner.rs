@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::fakes;
+
+/// How often the client asks for a frame: 10 Hz, fast enough that the brain
+/// sees the screen react in real time. An unchanged screen sends nothing
+/// (push-capture backends), so the cost of the tick stays low.
+const FRAME_EVERY: Duration = Duration::from_millis(100);
 use crate::privacy::{CaptureScope, TargetBinding};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{Client, ClientConfig, UserMonitor};
@@ -27,6 +32,8 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Explicit consent for Drive mode (the real mouse and keyboard).
+    pub allow_drive: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +44,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        allow_drive: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,26 +56,20 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--allow-drive" => a.allow_drive = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive moves the user's real pointer and keyboard: it needs the explicit
+    // --allow-drive flag (the headless client's consent flow).
+    if a.mode == Mode::Drive && !a.allow_drive {
+        return Err("drive mode needs consent: add --allow-drive to let Freefall move your real mouse and keyboard".into());
     }
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive [--allow-drive]] [--private NAME] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -137,6 +139,7 @@ pub fn run(client_name: &str, a: &Args, backends: Backends) -> Result<Vec<String
 pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks) -> Result<Vec<String>, String> {
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.allow_drive;
     if let Some(name) = &a.private {
         cfg.scope = CaptureScope::Private {
             display: 1,
@@ -154,14 +157,20 @@ pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks
         c.send_text(text)?;
     }
     let deadline = Instant::now() + Duration::from_secs(a.seconds);
-    let mut last_frame = Instant::now();
-    let mut ended = a.text.is_none();
+    let mut next_frame = Instant::now();
+    let mut ended = false;
     while Instant::now() < deadline && !ended {
         c.poll_user()?;
         if c.stopped() {
             break;
         }
-        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100))?
+        // Wait for the brain at most until the next frame tick (50 ms at most,
+        // so user input and the deadline are seen promptly).
+        let wait = next_frame
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        let event = c.pump(wait)?;
+        if let Some(BrainEvent::TaskUpdated(t)) = &event
             && matches!(t.state.as_str(), "done" | "stopped")
         {
             ended = true;
@@ -169,9 +178,13 @@ pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks
         if c.stopped() {
             break; // Esc twice while a batch ran
         }
-        if last_frame.elapsed() >= Duration::from_secs(1) {
+        if matches!(event, Some(BrainEvent::Commands(_))) {
+            // The brain waits for the screen to react: capture right away.
+            next_frame = Instant::now();
+        }
+        if Instant::now() >= next_frame {
             c.capture_once()?;
-            last_frame = Instant::now();
+            next_frame = Instant::now() + FRAME_EVERY;
         }
     }
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -213,6 +226,8 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let drive = parse_args(&s(&["--mode", "drive", "--allow-drive"])).unwrap();
+        assert!(drive.allow_drive);
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(

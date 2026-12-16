@@ -10,7 +10,7 @@ pub mod probe;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 use crate::winlist;
@@ -26,6 +26,10 @@ pub fn init() -> Result<(), String> {
         if hr.is_err() {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
         }
+        // Keep the MTA alive for the process: when the last MTA thread exits,
+        // Windows tears it down and WinRT factories cached by windows-core
+        // (for example the capture factory) crash on the next thread.
+        CoIncrementMTAUsage().map_err(|e| format!("COM: {e}"))?;
     }
     Ok(())
 }

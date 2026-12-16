@@ -72,6 +72,8 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// A confirmation the brain is waiting for (ConfirmPolicy::Ask).
+    pending_confirm: Option<ConfirmRequest>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -99,6 +101,7 @@ impl<T: Transport> Client<T> {
             in_flight: Vec::new(),
             stopped: false,
             monitor: None,
+            pending_confirm: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -183,7 +186,9 @@ impl<T: Transport> Client<T> {
                 return Ok(false);
             }
         };
-        let frame = self.b.capture.grab(display, &plan)?;
+        let Some(frame) = self.b.capture.grab(display, &plan)? else {
+            return Ok(false); // screen unchanged: nothing new to send
+        };
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -304,15 +309,20 @@ impl<T: Transport> Client<T> {
                 self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                if self.cfg.confirm == ConfirmPolicy::Ask {
+                    self.log.push(format!("confirm asked: {}", r.summary));
+                    self.pending_confirm = Some(r.clone());
+                } else {
+                    let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                    self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                    self.send(
+                        ev::CONFIRM_REPLY,
+                        &ConfirmReply {
+                            confirm_id: r.confirm_id.clone(),
+                            approved,
+                        },
+                    )?;
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -410,6 +420,47 @@ impl<T: Transport> Client<T> {
                 Err(e)
             }
         }
+    }
+
+    /// The confirmation waiting for a UI answer (ConfirmPolicy::Ask).
+    pub fn pending_confirm(&self) -> Option<&ConfirmRequest> {
+        self.pending_confirm.as_ref()
+    }
+
+    /// Answer it. Nothing is sent when nothing is pending.
+    pub fn reply_confirm(&mut self, approved: bool) -> Result<(), String> {
+        let Some(r) = self.pending_confirm.take() else {
+            return Ok(());
+        };
+        let approved = approved && !self.stopped;
+        self.log.push(format!("confirm {approved}: {}", r.summary));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: r.confirm_id,
+                approved,
+            },
+        )
+    }
+
+    /// The user pressed Stop (a GUI button, like Esc twice): stops the
+    /// session from acting until `resume`.
+    pub fn stop(&mut self) -> Result<(), String> {
+        self.stopped = true;
+        let released = self.release_input();
+        self.send(
+            ev::INPUT_NACK,
+            &InputNack {
+                scope: NackScope::Escape,
+                cmd_ids: self.in_flight.clone(),
+                released,
+            },
+        )
+    }
+
+    /// A new request after `stop`: the session listens again.
+    pub fn resume(&mut self) {
+        self.stopped = false;
     }
 
     /// Let go of every key and button the agent holds (drive mode). Returns

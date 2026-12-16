@@ -88,6 +88,9 @@ class BrainConfig:
     draw_visible: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
+    # The executor can `open "Name"` (any platform): the planner prompt offers
+    # it instead of the Start menu or Spotlight.
+    can_open: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -135,7 +138,7 @@ def same_app(opened: str, front: str) -> bool:
     Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder."""
     a = opened.strip().lower().removesuffix(".app").strip()
     b = front.strip().lower().removesuffix(".app").strip()
-    return bool(a and b) and (a in b or b in a or b == "finder")
+    return bool(a and b) and (a in b or b in a or b in ("finder", "explorer"))
 
 
 @dataclass
@@ -180,6 +183,55 @@ class CommandSink(Protocol):
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult: ...
     def release_all(self) -> list[OSEvent]: ...
+
+
+def _windows_foreground() -> tuple[str, str] | None:
+    """(program name, window title) of the foreground window on Windows.
+
+    None off Windows or when the OS will not say. Never raises."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        import os
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        buf = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(hwnd, buf, 512)
+        title = buf.value
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        exe = ""
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            try:
+                size = wintypes.DWORD(1024)
+                path = ctypes.create_unicode_buffer(1024)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+                    exe = os.path.splitext(os.path.basename(path.value))[0]
+            finally:
+                kernel32.CloseHandle(handle)
+        return exe, title
+    except Exception:
+        return None
 
 
 class Brain:
@@ -357,7 +409,9 @@ class Brain:
             else:
                 self._refused_turn = True
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+                can_open = self._can_open() or (
+                    self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+                )
                 how = (
                     'To launch or switch to an app write open "App Name".'
                     if can_open
@@ -547,6 +601,7 @@ class Brain:
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "open" and res.error is None:
             self._opened = cmd.args["text"]
+            await self._wait_front(self._opened)
         if res.error:
             timing.extra["error"] = res.error
             if cmd.verb in draw.ALL_DRAW_VERBS:
@@ -745,6 +800,7 @@ class Brain:
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
+            can_open=self._can_open(),
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
@@ -993,8 +1049,38 @@ class Brain:
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
-        """The frontmost app's name, when the client reports it (None: unknown)."""
-        return None
+        """The frontmost app's name when known (None: unknown). A client that
+        reports it overrides this; on Windows the brain asks the OS itself."""
+        fg = _windows_foreground()
+        if fg is None:
+            return None
+        exe, title = fg
+        return exe or title or None
+
+    def frontmost_title(self) -> str | None:
+        """Title of the frontmost window when known. Only this machine's own
+        window: a client that overrides frontmost_app reports its own."""
+        if type(self).frontmost_app is not Brain.frontmost_app:
+            return None
+        fg = _windows_foreground()
+        if fg is None:
+            return None
+        return fg[1] or None
+
+    def _can_open(self) -> bool:
+        """May the planner write open "Name"? Configured, or the executor does it itself."""
+        return self.cfg.can_open or bool(getattr(self.executor, "supports_open", False))
+
+    def _front_matches(self, opened: str) -> bool | None:
+        """Is `opened` the app in front? None when the front app is unknown."""
+        front = self.frontmost_app()
+        if not front:
+            return None
+        if same_app(opened, front):
+            return True
+        title = self.frontmost_title()
+        want = opened.strip().lower().removesuffix(".app").strip()
+        return bool(title and want and want in title.lower())
 
     def _app_check(self) -> str | None:
         """After `open "X"`: why the screen does not show X in front, or None.
@@ -1003,10 +1089,48 @@ class Brain:
         without bringing it forward, so another app in front is normal there."""
         if self._opened is None or self.cfg.dry_run or self.cfg.background:
             return None
-        front = self.frontmost_app()
-        if not front or same_app(self._opened, front):
+        if self._front_matches(self._opened) is not False:
             return None
-        return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
+        return f'"{self._opened}" is not in front (the frontmost app is "{self.frontmost_app()}")'
+
+    async def _wait_front(self, name: str, timeout: float = 5.0) -> None:
+        """After `open "name"` ran: wait (bounded) until that app is in front,
+        so the next screenshot shows the app and not the screen before it
+        started. A planner that sees the old screen launches the app again."""
+        if self.cfg.dry_run or self.cfg.background:
+            return
+        if self._front_matches(name) is None:
+            return  # the front app is not reported: nothing to wait for
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self.killswitch.stopped:
+            if self._front_matches(name):
+                self.print(f'  "{name}" is in front')
+                return
+            await asyncio.sleep(0.2)
+        self.print(f'  "{name}" is not in front after {timeout:.0f} s')
+        self.feedback.append(
+            f'open "{name}" ran, but the app is not in front yet. It may still be starting: '
+            "wait 2000 and look again. Do not launch it a second time."
+        )
+
+    def _task_is_just_open(self) -> bool:
+        """Is the whole task `open <app>`? Uses the instant-command grammar."""
+        try:
+            from .. import instant  # lazy: instant imports commands and act.keys
+
+            intent = instant.match(self.task, platform=self.cfg.platform)
+        except Exception:
+            return False
+        return intent is not None and intent.kind == "open"
+
+    def _open_confirmed(self) -> bool:
+        """The task was only `open X` and X is in front: nothing left to judge,
+        so no model or decider guess is needed."""
+        if self._opened is None or self.cfg.dry_run or self.cfg.background:
+            return False
+        if self._front_matches(self._opened) is not True:
+            return False
+        return self._task_is_just_open()
 
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
@@ -1015,6 +1139,9 @@ class Brain:
             return None
         if self._app_check():
             return 0.0
+        if self._open_confirmed():
+            self.print(f'"{self._opened}" is in front: the open task is complete')
+            return 0.95
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
@@ -1033,6 +1160,9 @@ class Brain:
             self._log("done_check", ok=False, reason=why)
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
             return 0.0
+        if self._open_confirmed():
+            self.print(f'"{self._opened}" is in front: the open task is complete')
+            return 0.95
         frame = self.ring.newest()
         if frame is None:
             return None

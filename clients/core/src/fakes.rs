@@ -61,17 +61,17 @@ impl Capture for FakeCapture {
     fn windows(&self) -> Vec<WindowInfo> {
         self.windows.clone()
     }
-    fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+    fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
         *self.grabs.borrow_mut() += 1;
         // The fixture stands in for whatever the plan allows; Private-mode
         // frames report the owner the test set.
         let owner = if plan.keep.is_some() { self.owner } else { None };
-        Ok(Frame {
+        Ok(Some(Frame {
             jpeg: FIXTURE_JPEG.to_vec(),
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
-        })
+        }))
     }
 }
 

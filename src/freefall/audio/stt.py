@@ -22,6 +22,7 @@ import io
 import ipaddress
 import math
 import re
+import sys
 import time
 import wave
 from typing import Protocol
@@ -162,6 +163,14 @@ class GeminiTranscription:
             return self._PROMPT
         return f"The speaker uses {language_name(self.language)}. " + self._PROMPT
 
+    async def _post(self, payload: dict) -> httpx.Response:
+        return await client(self.base_url).post(
+            f"{self.base_url}/models/{self.model}:generateContent",
+            headers={"x-goog-api-key": self._key, "content-type": "application/json"},
+            json=payload,
+            timeout=httpx.Timeout(30.0),
+        )
+
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         if not self._key:
             raise MissingSTTKey(self.name)
@@ -176,15 +185,20 @@ class GeminiTranscription:
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+            # Transcribing needs no reasoning. With thinking on, the thinking tokens count against
+            # maxOutputTokens and can leave no text at all (an empty transcript), and it costs seconds.
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 1024,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
         }
         t0 = time.perf_counter()
-        resp = await client(self.base_url).post(
-            f"{self.base_url}/models/{self.model}:generateContent",
-            headers={"x-goog-api-key": self._key, "content-type": "application/json"},
-            json=payload,
-            timeout=httpx.Timeout(30.0),
-        )
+        resp = await self._post(payload)
+        if resp.status_code == 400 and "thinking" in resp.text.lower():
+            # This model cannot switch thinking off: ask again without the setting.
+            payload["generationConfig"].pop("thinkingConfig")
+            resp = await self._post(payload)
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
@@ -194,7 +208,13 @@ class GeminiTranscription:
             for part in cand.get("content", {}).get("parts", [])
             if part.get("text") and not part.get("thought")
         ]
-        return "".join(parts).strip()
+        text = "".join(parts).strip()
+        if not text:
+            reasons = [c.get("finishReason") for c in resp.json().get("candidates", []) if c.get("finishReason")]
+            reason = reasons[0] if reasons else "no candidates"
+            if reason != "STOP":  # STOP with no text is silence, which the prompt asks for
+                print(f"stt: Gemini returned no text (finishReason={reason})", file=sys.stderr)
+        return text
 
 
 class LocalURLError(ValueError):

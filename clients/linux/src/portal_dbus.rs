@@ -365,7 +365,7 @@ impl Capture for PortalCapture {
         }
     }
 
-    fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+    fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
         let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
         let bounds = self.bounds().ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
@@ -391,12 +391,12 @@ impl Capture for PortalCapture {
             (true, _) => return Err("Private mode without a window stream".into()),
         };
         let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
-        Ok(Frame {
+        Ok(Some(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,
             owner,
-        })
+        }))
     }
 }
 

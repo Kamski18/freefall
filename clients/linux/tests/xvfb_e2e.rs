@@ -97,7 +97,7 @@ fn xvfb_end_to_end() {
         canvas.rgb.chunks(3).any(is_red),
         "the other app shows in a full-screen frame"
     );
-    let frame = full.grab(1, &plan).unwrap();
+    let frame = full.grab(1, &plan).unwrap().unwrap();
     assert_eq!(&frame.jpeg[..2], &[0xff, 0xd8]);
 
     // 3. Private mode: only the target's own pixels, even where the other

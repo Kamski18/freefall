@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -39,6 +40,8 @@ class Executor:
             # Only a client that sent the element table can act on its ids.
             res.error = "element commands need a client with an element table"
             return res
+        if cmd.verb == "open" and sys.platform == "win32":
+            return await self._open_windows(cmd, res)
         if cmd.verb == "open" and self.live:
             # Opening apps and folders is done by the Freefall app client.
             res.error = "open needs the Freefall app client"
@@ -64,6 +67,27 @@ class Executor:
             self.release_all()
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
+        return res
+
+    @property
+    def supports_open(self) -> bool:
+        """This executor runs `open "Name"` itself (Windows), so the planner may use it."""
+        return sys.platform == "win32"
+
+    async def _open_windows(self, cmd: Command, res: ExecResult) -> ExecResult:
+        """open "Name": switch to the app if it runs, else launch it. Dry-run only resolves the name."""
+        from . import launch_win
+
+        if self.killswitch.stopped:
+            res.error = "stopped by kill switch"
+            return res
+        # Resolving can take about a second (Start-menu search): keep the event loop free.
+        outcome = await asyncio.get_running_loop().run_in_executor(
+            None, launch_win.open_target, cmd.args["text"], not self.live
+        )
+        res.error = outcome.error
+        res.posted_t = self.clock.now()
+        res.injected = self.live and outcome.error is None
         return res
 
     async def _post_events(self, res: ExecResult) -> None:

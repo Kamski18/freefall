@@ -147,6 +147,36 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
+fn ask_policy_keeps_the_confirmation_for_the_ui_and_stop_pauses_acting() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k9", "cmd_id": "c1", "summary": "press return (send)", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "Ask sends no reply by itself");
+    assert_eq!(c.pending_confirm().unwrap().summary, "press return (send)");
+    c.reply_confirm(true).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k9", "approved": true})
+    );
+    assert!(c.pending_confirm().is_none());
+    c.reply_confirm(false).unwrap();
+    assert!(brain.idle(), "no second reply once answered");
+
+    // Stop (the GUI's button): the brain is told, and commands stop until resume.
+    c.stop().unwrap();
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    let results = command(&mut brain, &mut c, json!([{"cmd_id": "c2", "line": "say \"hi\"", "mode": "dry-run"}]));
+    assert_eq!(results[0]["ok"], json!(false), "stopped");
+    c.resume();
+    let results = command(&mut brain, &mut c, json!([{"cmd_id": "c3", "line": "say \"hi\"", "mode": "dry-run"}]));
+    assert_eq!(results[0]["ok"], json!(true), "acts again after resume");
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([

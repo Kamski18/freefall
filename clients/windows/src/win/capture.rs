@@ -39,6 +39,9 @@ use crate::winlist;
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
+/// Send the last frame at least this often while the screen is unchanged, so
+/// the brain never works from a stale view (same as the brain's gate).
+const HEARTBEAT: Duration = Duration::from_secs(2);
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("capture: {what}: {e}")
@@ -134,16 +137,17 @@ impl Stream {
         })
     }
 
-    /// The newest frame: drain what Windows queued, keep the last, read it
-    /// back. Waits for the first frame; later, an unchanged screen reuses the
-    /// previous one.
-    fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
+    /// The newest frame and whether the pool sent a new one since the last
+    /// call: drain what Windows queued, keep the last, read it back. Waits for
+    /// the first frame; later, an unchanged screen reuses the previous one.
+    fn latest(&mut self, d3d: &D3d) -> Result<(&Bgra, bool), String> {
         let deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
             } else {
                 Duration::ZERO
             };
+        let mut fresh = false;
         loop {
             let mut newest = None;
             while let Ok(f) = self.pool.TryGetNextFrame() {
@@ -167,15 +171,18 @@ impl Stream {
                     self.size = content;
                 }
                 self.last = Some(img?);
+                fresh = true;
             }
             if self.last.is_some() || Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        self.last
+        let last = self
+            .last
             .as_ref()
-            .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
+            .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".to_string())?;
+        Ok((last, fresh))
     }
 }
 
@@ -230,6 +237,11 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// When the last frame was handed to the session (for the heartbeat).
+    last_sent: Option<Instant>,
+    /// Private mode: the windows composited last time (a move or resize of
+    /// the target's window changes the frame even if its pixels did not).
+    last_private: Option<Vec<(isize, [f64; 4], [f64; 4])>>,
 }
 
 impl WinCapture {
@@ -247,6 +259,8 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            last_sent: None,
+            last_private: None,
         })
     }
 
@@ -254,7 +268,7 @@ impl WinCapture {
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(err("interop"))
     }
 
-    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
+    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4], bool), String> {
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -267,11 +281,11 @@ impl WinCapture {
             self.streams.insert(key, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
-        Ok((img, m.rect))
+        let (img, fresh) = self.streams.get_mut(&key).unwrap().latest(d3d)?;
+        Ok((img, m.rect, fresh))
     }
 
-    fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
+    fn window_image(&mut self, hwnd: isize) -> Result<(&Bgra, bool), String> {
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
             let item: GraphicsCaptureItem =
@@ -331,62 +345,73 @@ impl Capture for WinCapture {
         probe::windows().into_iter().map(|(_, w)| w).collect()
     }
 
-    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let Some(keep) = &plan.keep else {
-            // Full screen: the monitor, cropped to the plan's region.
-            let (img, rect) = self.monitor_stream(display)?;
-            let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return self.encode(img, None);
-        };
-        // Private mode: only the bound instance's own windows, each from its
-        // own capture item. Anything missing fails closed.
-        let target = self.target.ok_or("capture: Private mode without a bound target")?;
-        let windows = probe::windows();
-        let order = winlist::paint_order(&windows, target);
-        let mut wanted: Vec<(isize, [f64; 4], [f64; 4])> = Vec::new();
-        for (hwnd, rect) in order {
-            // The app the window belongs to (a Store app frame: the app, not the frame host).
-            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-                return Err("capture: a window changed owner".into());
-            }
-            for k in keep {
-                if let Some(part) = intersect(rect, *k) {
-                    wanted.push((hwnd, rect, part));
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
+        let (img, owner, fresh) = if let Some(keep) = &plan.keep {
+            // Private mode: only the bound instance's own windows, each from its
+            // own capture item. Anything missing fails closed.
+            let target = self.target.ok_or("capture: Private mode without a bound target")?;
+            let windows = probe::windows();
+            let order = winlist::paint_order(&windows, target);
+            let mut wanted: Vec<(isize, [f64; 4], [f64; 4])> = Vec::new();
+            for (hwnd, rect) in order {
+                // The app the window belongs to (a Store app frame: the app, not the frame host).
+                let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
+                if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+                    return Err("capture: a window changed owner".into());
+                }
+                for k in keep {
+                    if let Some(part) = intersect(rect, *k) {
+                        wanted.push((hwnd, rect, part));
+                    }
                 }
             }
-        }
-        if wanted.is_empty() {
-            return Err("capture: no window of the target app on screen".into());
-        }
-        // Close streams of windows that are gone; the monitor streams stay.
-        let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
-        self.streams.retain(|k, _| *k < 0 || live.contains(k));
-        let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
-        for (hwnd, rect, part) in wanted {
-            let img = self.window_image(hwnd)?.clone();
-            // Checked again after the read: a Store frame can be handed to
-            // another app between the check above and the capture. Its pixels
-            // are dropped, never composited.
-            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-                self.streams.remove(&hwnd);
-                continue;
+            if wanted.is_empty() {
+                return Err("capture: no window of the target app on screen".into());
             }
-            images.push((img, rect, part));
+            // Close streams of windows that are gone; the monitor streams stay.
+            let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
+            self.streams.retain(|k, _| *k < 0 || live.contains(k));
+            let layout_changed = self.last_private.as_deref() != Some(wanted.as_slice());
+            let mut fresh = layout_changed;
+            let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
+            for (hwnd, rect, part) in wanted.iter().copied() {
+                let (img, got) = self.window_image(hwnd)?;
+                fresh |= got;
+                let img = img.clone();
+                // Checked again after the read: a Store frame can be handed to
+                // another app between the check above and the capture. Its pixels
+                // are dropped, never composited.
+                let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
+                if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+                    self.streams.remove(&hwnd);
+                    continue;
+                }
+                images.push((img, rect, part));
+            }
+            if images.is_empty() {
+                return Err("capture: no window of the target app on screen".into());
+            }
+            let layers: Vec<Layer> = images
+                .iter()
+                .map(|(image, rect, part)| Layer {
+                    image,
+                    origin: [rect[0], rect[1]],
+                    keep: *part,
+                })
+                .collect();
+            self.last_private = Some(wanted);
+            (frame::composite(plan.region, &layers), Some(target), fresh)
+        } else {
+            // Full screen: the monitor, cropped to the plan's region.
+            let (img, rect, fresh) = self.monitor_stream(display)?;
+            let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            (img, None, fresh)
+        };
+        // Unchanged screen: skip the encode and the send until the heartbeat.
+        if !fresh && self.last_sent.is_some_and(|t| t.elapsed() < HEARTBEAT) {
+            return Ok(None);
         }
-        if images.is_empty() {
-            return Err("capture: no window of the target app on screen".into());
-        }
-        let layers: Vec<Layer> = images
-            .iter()
-            .map(|(image, rect, part)| Layer {
-                image,
-                origin: [rect[0], rect[1]],
-                keep: *part,
-            })
-            .collect();
-        let img = frame::composite(plan.region, &layers);
-        self.encode(img, Some(target))
+        self.last_sent = Some(Instant::now());
+        self.encode(img, owner).map(Some)
     }
 }

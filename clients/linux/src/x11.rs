@@ -570,15 +570,15 @@ impl Capture for X11Capture {
         windows::private_infos(&owned, self.target, |frame| tracked && paint.painted(frame))
     }
 
-    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
         let (canvas, owner) = self.grab_canvas(display, plan)?;
         let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
-        Ok(Frame {
+        Ok(Some(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,
             owner,
-        })
+        }))
     }
 }
 

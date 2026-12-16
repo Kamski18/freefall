@@ -25,7 +25,9 @@ pub trait Capture {
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
-    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// `Ok(None)`: the screen is unchanged since the last frame (push-capture
+    /// backends), so the session sends nothing.
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
