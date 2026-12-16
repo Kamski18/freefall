@@ -49,7 +49,7 @@ enum SelfTest {
         result = ["bundle": Bundle.main.bundlePath, "port": port, "ok": false]
 
         // Onboarding, model page: pick the Demo model as the button does.
-        let w = window(OnboardingView(state: state, flow: .walked(to: .model)))
+        let w = window(OnboardingView(state: state, flow: .walked(to: .agent)))
         state.useDemoModel()
         result["provider"] = state.provider
         result["provider_spec"] = state.providerSpec
@@ -72,7 +72,7 @@ enum SelfTest {
                 // waiting dry run then connects. Onboarding, dry-run page.
                 started = Date()
                 state.acceptDisclosure()
-                w.contentViewController = NSHostingController(rootView: OnboardingView(state: state, flow: .walked(to: .firstTry)))
+                w.contentViewController = NSHostingController(rootView: OnboardingView(state: state, flow: .walked(to: .practice)))
                 poll(state, window: w, out: out, deadline: Date().addingTimeInterval(timeout))
             }
         }

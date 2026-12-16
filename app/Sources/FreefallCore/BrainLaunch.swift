@@ -84,14 +84,31 @@ public enum BrainLaunch {
     /// where its key came from, plus the exit-with-app switch: the brain quits
     /// when the app closes its stdin, so a crashed app never leaves a brain
     /// with stale keys behind.
-    public static func childEnvironment(base: [String: String], keys: [String: String]) -> [String: String] {
+    public static func childEnvironment(base: [String: String], keys: [String: String],
+                                        ownerToken: String? = nil) -> [String: String] {
         var env = base
+        env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
         let given = keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
+        if let ownerToken { env[ownerTokenEnv] = ownerToken }
         env["FREEFALL_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
         env["FREEFALL_EXIT_WITH_APP"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         return env
+    }
+
+    /// The brain reads its owner token from here once at start and removes
+    /// it from its environment (public #958).
+    public static let ownerTokenEnv = "FREEFALL_OWNER_TOKEN"
+
+    /// A fresh owner token for each brain the app starts: 32 random bytes
+    /// as hex. The app sends it in session.create so the brain knows the
+    /// session is the app that started it, the only client whose Drive
+    /// consent, confirmations and Live provider count as the user's
+    /// settings. Kept in memory only: never in arguments, files or logs.
+    public static func newOwnerToken() -> String {
+        var rng = SystemRandomNumberGenerator()  // the system CSPRNG
+        return (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
     }
 
     /// In-memory fingerprint of the keys a brain was started with, so a
@@ -207,9 +224,13 @@ public enum BrainLaunch {
     public struct Voice: Equatable, Sendable {
         public var local: Bool
         public var language: String
-        public init(local: Bool = false, language: String = "") {
+        /// A speech model the brain runs on this Mac (LocalSpeechModel id),
+        /// "" = none. When set it is the speech-to-text, whatever `local` says.
+        public var model: String
+        public init(local: Bool = false, language: String = "", model: String = "") {
             self.local = local
             self.language = language
+            self.model = model
         }
 
         public static let localSTT = "whisper-local"
@@ -226,7 +247,11 @@ public enum BrainLaunch {
         /// can never inject another flag.
         public var serveArguments: [String] {
             var out: [String] = []
-            if local { out += ["--stt", Self.localSTT] }
+            if let m = LocalSpeechModel.named(model) {
+                out += ["--stt", m.id]  // a speech model the brain runs itself
+            } else if local {
+                out += ["--stt", Self.localSTT]
+            }
             if Self.languages.contains(where: { $0.code == language && !$0.code.isEmpty }) {
                 out += ["--stt-language", language]
             }
@@ -254,23 +279,31 @@ public enum BrainLaunch {
                                  exists: exists)
     }
 
+    /// Any `freefall-client` subcommand (Settings > Voice runs `speech-model`), with the
+    /// same Python as the brain: the one bundled in the app first.
+    public static func tool(install: Install?, bundlePath: String, uvCandidates: [String], arguments: [String],
+                            exists: (String) -> Bool) throws -> Command {
+        try pythonCommand(["-m", "freefall.cli"] + arguments, install: install, bundlePath: bundlePath,
+                          uvCandidates: uvCandidates, exists: exists)
+    }
+
     /// The same interpreter search for any `python ARGS` (the updater runs
     /// `-m freefall.cli update ...` with it).
     public static func pythonCommand(_ pythonArguments: [String], install: Install?, bundlePath: String,
                                      uvCandidates: [String], exists: (String) -> Bool) throws -> Command {
-        let serve = pythonArguments
+        let cli = pythonArguments
         let bundled = bundledPython(bundlePath: bundlePath)
         if exists(bundled) {
-            return Command(executable: bundled, arguments: bundledFlags + serve, bundled: true)
+            return Command(executable: bundled, arguments: bundledFlags + cli, bundled: true)
         }
         let nearRoot = rootNextTo(bundlePath: bundlePath)
         let roots = [install?.root, nearRoot].compactMap { $0 }.filter { exists($0 + "/pyproject.toml") }
         let pythons = [install?.python] + roots.map { $0 + "/.venv/bin/python" }
         if let py = pythons.compactMap({ $0 }).first(where: exists) {
-            return Command(executable: py, arguments: serve)
+            return Command(executable: py, arguments: cli)
         }
         if let root = roots.first, let uv = uvCandidates.first(where: exists) {
-            return Command(executable: uv, arguments: ["run", "--quiet", "--project", root, "python"] + serve)
+            return Command(executable: uv, arguments: ["run", "--quiet", "--project", root, "python"] + cli)
         }
         throw LaunchError.notInstalled
     }

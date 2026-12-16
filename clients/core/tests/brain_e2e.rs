@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::{BrainEvent, Mode};
+use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 
@@ -124,6 +125,38 @@ fn dry_run_demo_with_the_real_brain_posts_nothing() {
 }
 
 #[test]
+fn runner_distinguishes_a_connection_check_from_an_unfinished_request() {
+    use freefall_client_core::runner::{Args, parse_args, run};
+
+    let Some(b) = brain() else { return };
+    let mut args = parse_args(&["--fake".into(), "--brain".into(), b.url.clone()]).unwrap();
+    let request = |args: &Args| run("freefall-test/0.1", args, fakes::backends(None).0);
+    args.seconds = 0;
+    assert!(request(&args).is_ok());
+    args.text = Some("show me a dry run".into());
+    assert_eq!(request(&args).unwrap_err(), "timed out before the task ended");
+
+    // A typed click has no pointer. The brain stops this instant task before it can act.
+    args.text = Some("click".into());
+    args.seconds = 5;
+    assert_eq!(request(&args).unwrap_err(), "task stopped");
+}
+
+#[test]
+fn runner_takes_the_largest_seconds_without_overflowing() {
+    // --seconds is a budget, not a deadline added to Instant::now().
+    let Some(b) = brain() else { return };
+    let args: Vec<String> = ["--fake", "--brain", &b.url, "--text", "show me a dry run"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut a = freefall_client_core::runner::parse_args(&args).unwrap();
+    a.seconds = u64::MAX;
+    let out = freefall_client_core::runner::run("freefall-test/0.1", &a, fakes::backends(None).0).unwrap();
+    assert!(out.iter().any(|l| l.starts_with("say: ")), "{out:?}");
+}
+
+#[test]
 fn the_binaries_runner_finishes_the_demo() {
     let Some(b) = brain() else { return };
     let args: Vec<String> = [
@@ -195,6 +228,15 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
         rect: [600, 300, 80, 30],
         ..Default::default()
     });
+    // The text field the demo clicks before it types.
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        title: Some("Message".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [540, 340, 200, 40],
+        ..Default::default()
+    });
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = Mode::Background;
     cfg.scope = CaptureScope::Private {
@@ -202,10 +244,15 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
         binding: APP,
         name: "FixtureApp".into(),
     };
+    // This client reports no keyboard focus and cannot approve (Deny). The
+    // demo clicks the text field under (640, 360) and types a phrase with
+    // spaces: the click names the focus (a "field"), so nothing asks.
+    assert_eq!(cfg.confirm, ConfirmPolicy::Deny);
     let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
     let mut c = Client::new(cfg, t, backends);
     c.start(Duration::from_secs(5)).unwrap();
     run_demo(&mut c);
+    assert!(!c.log.iter().any(|l| l.starts_with("confirm ")), "{:?}", c.log);
     assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
     let posted = h.posted.borrow();
     assert!(!posted.is_empty(), "background input went to the fake target");

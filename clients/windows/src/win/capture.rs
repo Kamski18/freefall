@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
@@ -74,6 +74,12 @@ impl D3d {
         .map_err(err("D3D11 device"))?;
         let device = device.ok_or("capture: no D3D11 device")?;
         let context = context.ok_or("capture: no D3D11 context")?;
+        // The frame pools are free-threaded: Windows uses this device from its
+        // capture thread while ours copies and maps on the immediate context.
+        // The immediate context is not thread-safe on its own.
+        let guard: ID3D11Multithread = context.cast().map_err(err("D3D11 multithread"))?;
+        // SAFETY: a valid context; the call only sets a flag.
+        let _ = unsafe { guard.SetMultithreadProtected(true) };
         let dxgi: IDXGIDevice = device.cast().map_err(err("DXGI device"))?;
         // SAFETY: a valid DXGI device.
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
@@ -105,8 +111,16 @@ impl D3d {
             let w = (size.Width.max(1) as u32).min(desc.Width);
             let h = (size.Height.max(1) as u32).min(desc.Height);
             let pitch = mapped.RowPitch as usize;
-            let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h as usize);
-            let img = Bgra::from_rows(w, h, pitch, bytes);
+            let row = w as usize * 4;
+            // D3D11 guarantees `pitch` bytes per row except the last, which
+            // may end right after its pixels: never claim more than that.
+            let img = if mapped.pData.is_null() || h == 0 || row == 0 || pitch < row {
+                Err("capture: short texture readback".into())
+            } else {
+                let len = pitch * (h as usize - 1) + row;
+                let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, len);
+                Bgra::from_rows(w, h, pitch, bytes)
+            };
             self.context.Unmap(&staging, 0);
             img
         }
@@ -157,21 +171,32 @@ impl Stream {
             }
             if let Some(f) = newest {
                 let content = f.ContentSize().map_err(err("content size"))?;
-                let surface = f.Surface().map_err(err("surface"))?;
-                let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
-                // SAFETY: the surface wraps a D3D11 texture on our device.
-                let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
-                let img = d3d.read(&texture, content);
-                let _ = f.Close();
-                if content.Width != self.size.Width || content.Height != self.size.Height {
-                    // The window or monitor changed size: new buffers for the next frames.
-                    self.pool
-                        .Recreate(&d3d.winrt, FORMAT, 2, content)
-                        .map_err(err("recreate"))?;
-                    self.size = content;
+                if !frame::has_pixels(content.Width, content.Height) {
+                    // A minimized or mid-resize window sends an empty frame:
+                    // skip it (Recreate would fail with E_INVALIDARG) and keep
+                    // the last frame, as for an unchanged screen.
+                    let _ = f.Close();
+                } else {
+                    let surface = f.Surface().map_err(err("surface"))?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+                    // SAFETY: the surface wraps a D3D11 texture on our device.
+                    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+                    let img = d3d.read(&texture, content);
+                    let _ = f.Close();
+                    if content.Width != self.size.Width || content.Height != self.size.Height {
+                        // The window or monitor changed size: new buffers for the next frames.
+                        self.pool
+                            .Recreate(&d3d.winrt, FORMAT, 2, content)
+                            .map_err(err("recreate"))?;
+                        self.size = content;
+                    }
+                    self.last = Some(img?);
                 }
+<<<<<<< HEAD
                 self.last = Some(img?);
                 fresh = true;
+=======
+>>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
             }
             if self.last.is_some() || Instant::now() >= deadline {
                 break;
@@ -193,7 +218,7 @@ impl Drop for Stream {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Monitor {
     handle: HMONITOR,
     /// `[left, top, right, bottom]`, physical pixels.
@@ -268,7 +293,30 @@ impl WinCapture {
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(err("interop"))
     }
 
+<<<<<<< HEAD
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4], bool), String> {
+=======
+    /// Re-enumerate monitors and drop streams whose layout moved (#748).
+    /// The session calls this at the top of every capture cycle, so
+    /// bounds, the display list and the frame crop can never disagree
+    /// with live window/input coordinates. Cheap (EnumDisplayMonitors
+    /// only); a failed enumeration keeps the last known layout.
+    fn refresh_layout(&mut self) {
+        let fresh = monitors();
+        if fresh.is_empty() {
+            return;
+        }
+        let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
+        let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
+        for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
+            self.streams.remove(&key);
+        }
+        self.monitors = fresh;
+    }
+
+    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
+        self.refresh_layout();
+>>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -316,6 +364,10 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 }
 
 impl Capture for WinCapture {
+    fn refresh(&mut self) {
+        self.refresh_layout();
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         // Per-monitor DPI aware: points are physical pixels on Windows.
         self.monitors
@@ -332,6 +384,8 @@ impl Capture for WinCapture {
     }
 
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        // Layout is refreshed by the session (refresh()) before this read
+        // each capture cycle; never the startup layout (#748).
         let m = self.monitors.get(display.checked_sub(1)? as usize)?;
         Some([
             m.rect[0] as f64,

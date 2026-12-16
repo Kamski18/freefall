@@ -114,6 +114,10 @@ def test_find_codex_uses_trusted_folders_and_never_installs(tmp_path):
     assert chatgpt.find_codex(None, env={"FREEFALL_CODEX_BIN": str(exe)}, home=tmp_path / "x") == str(exe)
 
 
+def unexpected_status(_):
+    pytest.fail("doctor must not probe Codex login status")
+
+
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
     """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
     exe = make_exe(tmp_path / "bin/codex")
@@ -122,17 +126,17 @@ def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(exe.parent))
     monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
 
-    def unexpected_status(_):
-        pytest.fail("doctor must not run the CLI")
-
     assert chatgpt.find_codex() is None
     assert chatgpt.trusted_executable(exe) is None
     line, fix = chatgpt_plan_check(Config(provider="fake:demo"), status=unexpected_status)
-    assert "ownership" in line and fix is None
+    assert "lookup skipped" in line and "ownership" in line and "not found" not in line
+    assert fix is None
     cfg = Config(provider="codex:", codex_bin=str(exe))
     assert chatgpt.find_codex(cfg) is None
-    line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
-    assert "ownership" in line and fix and "provider" in fix
+    selected_line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+    assert selected_line == line
+    assert fix and "Choose another provider" in fix and "could not find" not in fix
+    assert chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status) == (line, fix)
     with pytest.raises(ProviderError, match="ownership"):
         collect(get_provider("codex:", cfg))
 
@@ -216,12 +220,13 @@ def test_doctor_with_a_hostile_path_runs_nothing(tmp_path, monkeypatch):
     exe.write_text(f"#!/bin/sh\ntouch {marker}\necho Logged in using ChatGPT\n", encoding="utf-8")
     exe.chmod(0o755)
     monkeypatch.chdir(work)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "nobody")
+    monkeypatch.setattr(chatgpt, "_candidate_dirs", lambda home: [])  # exercise only PATH
+    expected = "lookup skipped" if chatgpt.ownership_issue() else "not found"
     for path in [".", ""]:
         monkeypatch.setenv("PATH", path)
         monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
-        line, _ = chatgpt_plan_check(Config(provider="chatgpt:"))
-        assert "not found" in line
+        line, _ = chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status)
+        assert expected in line
     assert not marker.exists()
 
 
@@ -247,7 +252,7 @@ def test_login_status_runs_only_the_cli(codex):
     assert env <= chatgpt._ENV_KEEP | {"PATH"} | {k for k in env if k.startswith("LC_")}
 
 
-def test_doctor_reports_presence_and_sign_in_without_tokens(codex, monkeypatch):
+def test_doctor_reports_presence_and_sign_in_without_tokens(codex):
     cfg = Config(provider="chatgpt:", codex_bin=codex.exe)
     line, fix = chatgpt_plan_check(cfg)
     assert "signed in with ChatGPT" in line and codex.exe in line and fix is None
@@ -257,10 +262,17 @@ def test_doctor_reports_presence_and_sign_in_without_tokens(codex, monkeypatch):
     codex.mode("signed-out")
     line, fix = chatgpt_plan_check(cfg)
     assert "not signed in" in line and "codex login" in fix
-    line, fix = chatgpt_plan_check(Config(provider="openai:gpt-6-luna"), find=lambda cfg: None)
-    assert "not found" in line and fix is None  # optional when not selected
-    line, fix = chatgpt_plan_check(Config(provider="chatgpt:"), find=lambda cfg: None)
-    assert fix and "never" not in fix and "Install it yourself" in fix
+
+
+@pytest.mark.parametrize("provider", ["fake:demo", "chatgpt:", "codex:"])
+def test_doctor_missing_cli_with_ownership_checks(monkeypatch, provider):
+    monkeypatch.setattr(chatgpt, "ownership_issue", lambda: None)
+    line, fix = chatgpt_plan_check(Config(provider=provider), find=lambda cfg: None, status=unexpected_status)
+    assert "Codex CLI not found" in line and "ownership" not in line
+    if provider == "fake:demo":
+        assert fix is None
+    else:
+        assert fix == chatgpt.INSTALL_HINT and "Install it yourself" in fix and "never" not in fix
 
 
 def test_chatgpt_needs_no_api_key_and_no_model():
@@ -515,6 +527,84 @@ def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     init = next(m for m in t.sent if m.get("method") == "initialize")["params"]
     assert init["capabilities"] == {"experimentalApi": True}
     assert not any(m.get("method") == "turn/interrupt" for m in t.sent)  # completed turns are not interrupted
+
+
+def test_a_cancelled_request_is_cancelled_at_every_loop_step():
+    """CodexClient.request (thread/start, turn/start) cancelled at each loop
+    step around Codex's immediate reply: a cancel the task accepted always
+    ends in CancelledError, never in a returned reply."""
+
+    class Echo(MemoryTransport):
+        async def send(self, msg):
+            await super().send(msg)
+            if "id" in msg and "method" in msg:
+                self.from_codex.put_nowait({"id": msg["id"], "result": {"ok": True}})
+
+    async def go():
+        t = Echo()
+        client = chatgpt.CodexClient(t)
+        client._reader = asyncio.create_task(client._read_loop())
+        lost = []
+        try:
+            for step in range(12):
+                task = asyncio.create_task(client.request("ping", {}, timeout=5))
+                for _ in range(step):
+                    await asyncio.sleep(0)
+                if not task.cancel():
+                    continue  # it had already finished: nothing to drop
+                try:
+                    await task
+                    lost.append(step)
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            await client.close()
+        return lost
+
+    assert asyncio.run(go()) == []
+
+
+def test_a_cancel_that_lands_as_a_message_arrives_still_cancels_the_turn():
+    """The brain cancels a speculative planner turn when step_done says the
+    task is done. On Python 3.11, asyncio.wait_for dropped that cancel when
+    Codex's next message (here turn/completed) arrived in the same loop step:
+    the stream then ended normally and the brain waited forever for a turn
+    it had cancelled. The cancel must win."""
+    got: list[str] = []
+    outcome: dict = {}
+
+    async def turn(t):
+        await t.from_codex.put(
+            {
+                "id": 7,
+                **note("item/tool/call", callId="c", tool="freefall_commands", arguments={"lines": ['done "ok"']}),
+            }
+        )
+
+    async def consume(p):
+        async def read():
+            async for chunk in p.stream(MSGS, images=[FRAME]):
+                got.append(chunk)
+
+        task = asyncio.create_task(read())
+        while not got:
+            await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0)  # the stream is back waiting for Codex's next message
+        client = next(iter(chatgpt._CLIENTS.values()))
+        # The message and the cancel in the same loop step: the turn is still
+        # running when it is cancelled.
+        client._threads["T"].put_nowait(note("turn/completed", turn={"id": "U", "status": "completed"}))
+        assert task.cancel()
+        try:
+            await asyncio.wait_for(task, 5)
+            outcome["result"] = "finished"
+        except asyncio.CancelledError:
+            outcome["result"] = "cancelled"
+
+    run_memory(turn, consume)
+    assert got == ['done "ok"\n']
+    assert outcome["result"] == "cancelled"
 
 
 @pytest.mark.parametrize(

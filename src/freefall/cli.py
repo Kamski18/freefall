@@ -11,6 +11,7 @@ import sys
 import time
 from contextlib import aclosing
 from pathlib import Path
+from typing import TextIO
 
 from . import __version__
 from .config import Config, ConfigError, load_config, split_spec
@@ -66,6 +67,7 @@ def _key_vendor(spec: str) -> str | None:
         "heuristic",
         "none",
         "fake",
+        "nemotron",
         "ollama",
         "lmstudio",
         "vllm",
@@ -73,6 +75,9 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "parakeet",
+        "canary",
+        "whisper",
     }:
         return None
     if vendor == "structured":
@@ -87,8 +92,11 @@ def _key_vendor(spec: str) -> str | None:
         "google": "gemini",
         "gemini-live": "gemini",
         "gemini-computer-use": "gemini",
+        "openai-responses": "openai",
         "openai-realtime": "openai",
         "realtime": "openai",
+        "qwen": "dashscope",
+        "qwen-omni": "dashscope",
     }.get(vendor, vendor)
 
 
@@ -160,7 +168,19 @@ def _perm_checks() -> list[tuple[str, str, str]]:
     return _perm_checks_macos()
 
 
-async def _ping(spec: str, cfg: Config) -> str:
+def _ping_specs(cfg: Config) -> list[str]:
+    from .providers import VENDORS
+
+    # Match adapters, not keys: Gemini Live shares a key with the text adapter.
+    selected, _ = split_spec(cfg.provider)
+    return [
+        cfg.provider if VENDORS.get(selected) == VENDORS[vendor] else default
+        for vendor, default in DEFAULT_PING_MODELS.items()
+        if cfg.api_key(vendor)
+    ]
+
+
+async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
     from .providers import get_provider
     from .providers.base import Message
 
@@ -174,9 +194,11 @@ async def _ping(spec: str, cfg: Config) -> str:
                 first = (time.perf_counter() - t0) * 1000
             text += chunk
         total = (time.perf_counter() - t0) * 1000
-        return f"ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
+        if not text.strip():
+            return False, "FAIL no text returned within the 20-token ping limit"
+        return True, f"ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
     except Exception as exc:
-        return f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
+        return False, f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
 
 
 def _is_loopback(url: str) -> bool:
@@ -314,8 +336,10 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
         env = " or ".join(cfg.key_envs.get(key_vendor, [])) or f"a {key_vendor} key"
         src = cfg.api_key_source(key_vendor)
         lines.append(
-            f"Selected model: {cfg.provider}. Its key {env} is "
-            + (f"available here (from ${src})." if src else "NOT set in this terminal.")
+            f"Selected model: {cfg.provider}. Its key {env} is available here (from ${src})."
+            if src
+            else f"Selected model: {cfg.provider}. FAIL: its key {env} is NOT set in this terminal, so every "
+            "request to a brain started here fails."
         )
     if app_provider:
         account = KEY_ENV_FOR.get(APP_PROVIDERS.get(app_provider.lower(), ""))
@@ -328,8 +352,8 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
             )
         elif app_key_saved is False:
             lines.append(
-                f"Freefall.app uses {app_provider}, but no {account} is saved in the app yet. "
-                "Paste it in Freefall > Settings > Models."
+                f"FAIL: Freefall.app uses {app_provider}, but no {account} is saved in the app yet, so every "
+                "request in the app fails. Paste it in Freefall > Settings > Models."
             )
         else:
             lines.append(f"Freefall.app uses {app_provider}; could not check the Keychain for {account}.")
@@ -371,8 +395,13 @@ def doctor_fixes(
     local_up: set[str],
     cfg: Config,
     host_app: str = "your terminal app",
+    app: tuple[str | None, bool | None] = (None, None),
 ) -> list[str]:
-    """Plain-word fixes for what `doctor` found. Empty list = nothing to fix."""
+    """Plain-word fixes for what `doctor` found. Empty list = nothing to fix.
+
+    `app` is app_selection(): the provider picked in Freefall.app and whether
+    its key is saved. A keyed provider with no key fails every request, so it
+    is always a fix, never "All good"."""
     fixes: list[str] = []
     for name, status, _why in perms:
         if name == "Microphone":
@@ -407,12 +436,17 @@ def doctor_fixes(
             "freefall run --provider fake:demo --text hi"
         )
     elif not _vendor_has_key(cfg, cfg.provider):
-        env = KEY_ENV_FOR.get(vendor, f"the {vendor} key")
+        # The key's vendor, not the spec's: claude:... and openai-responses:...
+        # need the Anthropic and OpenAI keys the app's providers use.
+        key_vendor = _key_vendor(cfg.provider) or vendor
+        env = KEY_ENV_FOR.get(key_vendor, f"the {key_vendor} key")
         alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
         hint = f", or use a model you have a key for: --provider {alt}" if alt else ""
-        fixes.append(
-            f"The configured model {cfg.provider} needs {env}, which is not set. Set {env} in your environment{hint}."
-        )
+        fix = f"The configured model {cfg.provider} needs {env}, which is not set. Set {env} in your environment{hint}."
+        app_name = app[0]
+        if app_name and APP_PROVIDERS.get(app_name.lower()) != key_vendor:
+            fix += f" This is only for a brain you start in this terminal: Freefall.app uses {app_name}."
+        fixes.append(fix)
     elif vendor in LOCAL_SERVERS and vendor not in local_up:
         name, start = LOCAL_SERVERS[vendor]
         try:
@@ -427,6 +461,14 @@ def doctor_fixes(
         fixes.append(
             f"The configured model {cfg.provider} runs on {name}, which is not serving any model{where}. "
             f"Start it ({start}) and load a model{hint}."
+        )
+    app_name, app_key_saved = app
+    app_account = KEY_ENV_FOR.get(APP_PROVIDERS.get((app_name or "").lower(), ""))
+    if app_name and app_account and app_key_saved is False:
+        fixes.append(
+            f"Freefall.app uses {app_name}, which needs {app_account}, but none is saved in the app, so "
+            f"every request in the app fails. Paste the key in Freefall > Settings > Models, or pick "
+            "Local there to use Ollama on this Mac with no key."
         )
     return fixes
 
@@ -475,12 +517,18 @@ LOCAL_STT_START = (
 
 def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     """(status line, fix or None) for speech-to-text. Sends no audio."""
+    from .audio import local_speech
     from .audio.stt import LOCAL_VENDOR, language_name, probe_local
 
     vendor, _ = split_spec(cfg.stt)
     lang = f", language {language_name(cfg.stt_language)}" if cfg.stt_language else ", language auto"
     if vendor == "fake":
         return f"{cfg.stt} (scripted, no audio is sent anywhere){lang}", None
+    if local_speech.is_local(cfg.stt):
+        # Built-in on-device model: check the runtime and the weights, nothing is sent.
+        issue = local_speech.problem(cfg.stt)
+        status = "ready" if issue is None else "not ready"
+        return f"{cfg.stt}, audio stays on this device: {status}{lang}", issue
     if vendor != LOCAL_VENDOR:
         where = "sent to " + (cfg.base_url(vendor) or vendor)
         key = _key_vendor(cfg.stt)
@@ -518,8 +566,10 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     codex = (find or chatgpt.find_codex)(cfg)
     selected = split_spec(cfg.provider)[0] in ("chatgpt", "codex")
     if not codex:
-        if issue := chatgpt.ownership_issue():
-            return "Codex CLI not found (ownership checks unavailable)", issue if selected else None
+        if chatgpt.ownership_issue():
+            line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)"
+            fix = "Freefall cannot verify Codex CLI file ownership. Choose another provider."
+            return line, fix if selected else None
         return (
             "Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
             chatgpt.INSTALL_HINT if selected else None,
@@ -536,6 +586,14 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     if selected and state in ("signed-out", "unknown"):
         fix = f"The ChatGPT plan is selected but the Codex CLI is {words}. {chatgpt.SIGN_IN_HINT}"
     return line, fix
+
+
+def agent_accounts_check(detect=None) -> list[str]:
+    """`codex login status`, `claude auth status` and `agy login --status`, at
+    once, each with a deadline; categories only, no credential file opened."""
+    from . import accounts
+
+    return accounts.summary((detect or accounts.detect)())
 
 
 def _port_open(host: str, port: int) -> bool:
@@ -596,22 +654,31 @@ def cmd_doctor(args) -> int:
     else:
         how = "Freefall.app starts one by itself; by hand: freefall serve"
     print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"))
+    failed_pings = []
     if args.ping:
-        print("\nPing (tiny text request, a fraction of a cent each):")
-        specs = args.ping_spec or [s for v, s in DEFAULT_PING_MODELS.items() if cfg.api_key(v)]
+        print("\nPing (tiny text requests, provider charges may apply):")
+        specs = args.ping_spec or _ping_specs(cfg)
         for spec in specs:
-            print(f"  {spec:<40} {asyncio.run(_ping(spec, cfg))}")
+            ok, message = asyncio.run(_ping(spec, cfg))
+            print(f"  {spec:<40} {message}")
+            if not ok:
+                failed_pings.append(spec)
     point_line, point_fix = pointer_check(cfg)
     print(f"Pointer lane: {point_line}")
     voice_line, voice_fix = voice_check(cfg)
     print(f"Voice (speech-to-text): {voice_line}")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print(f"ChatGPT plan: {plan_line}")
+    print("Agent CLIs signed in on this Mac (their own status command only):")
+    for line in agent_accounts_check():
+        print(f"  {line}")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
     up = _local_up(local)
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
-    fixes = doctor_fixes(perms, keys, up, cfg, _host_app())
+    fixes = doctor_fixes(perms, keys, up, cfg, _host_app(), selection)
+    if failed_pings:
+        fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
     if point_fix:
         fixes.append(point_fix)
     if voice_fix:
@@ -630,6 +697,23 @@ def cmd_doctor(args) -> int:
 
 
 # ------------------------------------------------------------------------- run
+def watch_user_input(brain, executor, loop):
+    """Connect the CLI input monitor to the brain. Returns the monitor's
+    on_user_input hook: each event goes to brain.interrupt on the loop. A
+    type line stops only on a takeover the brain did not ignore (not on the
+    keys that answer a terminal confirmation, which the raw monitor count
+    would include)."""
+    executor.user_event_count = lambda: brain.takeovers
+
+    def on_user_input(kind, keycode=None, at=None):
+        # `at`: when the monitor saw the key (UserInputMonitor.handle), else
+        # now, on the monitor's thread. The loop may be busy and handle it
+        # much later (Brain._answers_prompt).
+        loop.call_soon_threadsafe(brain.interrupt, f"user {kind}", keycode, time.monotonic() if at is None else at)
+
+    return on_user_input
+
+
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
@@ -677,6 +761,17 @@ async def _run_async(args, cfg: Config) -> int:
         out(f"capture unavailable: {exc}")
         tele.close()
         return 2
+    killswitch = KillSwitch()
+    exec_backend = make_input_backend(live)
+    executor = Executor(exec_backend, clock, killswitch, live=live)
+    call_soon = asyncio.get_running_loop().call_soon_threadsafe
+
+    def capture_lost() -> None:
+        # Block new input immediately. Release held input on the planner
+        # thread even if the model never sends another token.
+        killswitch.trigger("screen capture failed")
+        call_soon(executor.release_all)
+
     ring = FrameRing(cfg.ring_size)
     capturer = Capturer(
         backend,
@@ -687,6 +782,7 @@ async def _run_async(args, cfg: Config) -> int:
         max_edge=cfg.max_edge,
         jpeg_quality=cfg.jpeg_quality,
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
+        on_capture_lost=capture_lost,
     )
     unit = "px" if sys.platform == "win32" else "pt"
     out(
@@ -695,9 +791,6 @@ async def _run_async(args, cfg: Config) -> int:
     )
     capturer.start()
 
-    killswitch = KillSwitch()
-    exec_backend = make_input_backend(live)
-    executor = Executor(exec_backend, clock, killswitch, live=live)
     gate = SafetyGate(
         decider,
         threshold=cfg.risk_threshold,
@@ -706,9 +799,11 @@ async def _run_async(args, cfg: Config) -> int:
         confirm=terminal_confirm,
         live=live,
         confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
+        fast_path=cfg.risk_fast_path,
     )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
+    from .act.focus import make_front_app
 
     brain = Brain(
         provider=provider,
@@ -723,8 +818,11 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        # Keyboard lines after a terminal confirmation go back to the target
+        # app first (issue #236). Live only: dry-run never asks.
+        front_app=make_front_app() if live else None,
         config=BrainConfig(
-            max_turns=cfg.max_turns,
+            max_turns=cfg.turns_for("drive" if live else "dry-run"),
             max_seconds=cfg.max_seconds,
             max_tokens=cfg.max_tokens,
             frames_per_turn=cfg.frames_per_turn,
@@ -741,9 +839,10 @@ async def _run_async(args, cfg: Config) -> int:
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
+        on_user_input = watch_user_input(brain, executor, loop)
         monitor = UserInputMonitor(
             killswitch,
-            on_user_input=(lambda kind: loop.call_soon_threadsafe(brain.interrupt, f"user {kind}")) if live else None,
+            on_user_input=on_user_input if live else None,
             on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
         ).start()
         brain.user_idle = monitor.idle_for
@@ -767,13 +866,19 @@ async def _run_async(args, cfg: Config) -> int:
     voice_task = None
     try:
         if args.voice or args.voice_file:
-            from .audio.voice import TranscriptionFailed
+            from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
 
             try:
                 task_text = await _voice_start(args, cfg, decider, brain, out)
             except TranscriptionFailed as exc:
                 out(
                     f"speech-to-text failed: {exc}; check the speech-to-text service, its key and the network. Nothing to do"
+                )
+                return 3
+            except VoiceDecisionFailed:
+                out(
+                    "voice decision failed. Speech was transcribed, but the model could not tell "
+                    "whether you were addressing Freefall. Check --decider and try again."
                 )
                 return 3
             except Exception as exc:
@@ -786,11 +891,19 @@ async def _run_async(args, cfg: Config) -> int:
         if not task_text:
             out("nothing to do: pass --text or --voice/--voice-file")
             return 2
+        # The database outlives this process. A new request owns its notes,
+        # even if a previous command left an unfinished task active.
+        request = tasks.add(task_text, activate=True)
+        brain.note_task_id = request.id
         out(f"task: {task_text}")
         result = await brain.run(task_text)
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise
+    else:
+        # The planner can activate another task or finish this one explicitly.
+        if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
+            tasks.done(request.id)
     finally:
         executor.release_all()
         capturer.stop()
@@ -833,12 +946,22 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
     from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
-    from .audio.voice import TranscriptionFailed
+    from .audio.stt import missing_key
+    from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
+    from .audio.early import early_enabled
 
     try:
         stt = make_stt(cfg.stt, cfg)
     except ValueError as exc:  # unknown spec, or a local STT URL that is not loopback
         raise SystemExit(f"speech-to-text: {exc}") from None
+    if missing_key(stt):
+        # Listening without a key turns every utterance into a failure that a
+        # live microphone never reports: refuse before recording anything.
+        vendor = split_spec(stt.name)[0]
+        raise SystemExit(
+            f"No key for speech to text {stt.name}, so nothing was recorded. Set "
+            f"{KEY_ENV_FOR.get(vendor, 'an API key for ' + vendor)}, pick another --stt, or run freefall doctor."
+        )
     first: asyncio.Future = asyncio.get_running_loop().create_future()
 
     def on_intent(text: str) -> None:
@@ -851,14 +974,39 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         out(f"voice final: {text!r}")
         brain.add_utterance(text)
 
-    pipe = VoicePipeline(stt, decider, partial_every_s=cfg.partial_every_s, on_intent=on_intent, on_final=on_final)
+    pipe = VoicePipeline(
+        stt,
+        decider,
+        partial_every_s=cfg.partial_every_s,
+        on_intent=on_intent,
+        on_final=on_final,
+        early=early_enabled(cfg),
+    )
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
+
+    async def mic_with_feedback():
+        # A microphone has no end of file. Report each kind of final failure
+        # once while waiting for the first request, then let the user retry.
+        warned_stt = warned_decision = False
+        async for chunk in source:
+            yield chunk
+            if first.done():
+                continue
+            if not warned_stt and pipe.stt_failures:
+                out(f"speech-to-text failed ({pipe.stt_failures[-1]}). Check --stt. Still listening.")
+                warned_stt = True
+            if not warned_decision and pipe.had_final_decision_failure:
+                out(
+                    "voice decision failed. Freefall could not tell if you were addressing it. "
+                    "Check --decider. Still listening."
+                )
+                warned_decision = True
 
     async def run_pipe() -> None:
         try:
             async with aclosing(source):
-                await pipe.run(source)
+                await pipe.run(source if args.voice_file else mic_with_feedback())
         except asyncio.CancelledError:
             first.cancel()
             raise
@@ -878,6 +1026,8 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
                             f"{stt.name} could not transcribe {n} utterance{'s' if n > 1 else ''} ({reasons})"
                         )
                     )
+                elif pipe.had_final_decision_failure:
+                    first.set_exception(VoiceDecisionFailed())
                 else:
                     first.set_result(None)
 
@@ -893,6 +1043,12 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
 def cmd_run(args) -> int:
     cfg = _config_from_args(args)
+    if args.voice or args.voice_file:
+        from .audio import local_speech
+
+        if local_speech.is_local(cfg.stt) and (why := local_speech.problem(cfg.stt)):
+            print(f"error: {why}", file=sys.stderr)
+            return 2
     if args.live:
         if split_spec(cfg.provider)[0] == "fake":
             print(
@@ -903,22 +1059,37 @@ def cmd_run(args) -> int:
         if sys.platform == "win32" and args.no_tap:
             print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
             return 2
+    # Before the live confirmation and before capture starts.
+    if not (args.voice or args.voice_file or (args.text or "").strip()):
+        print("nothing to do: pass --text or --voice/--voice-file")
+        return 2
+    if args.live:
         cfg.dry_run = False
         if not args.yes_live:
             print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
+            from .safety.terminal import ask_line
+
             try:
-                answer = input("Type 'live' to continue: ")
+                answer = ask_line("Type 'live' to continue: ")
             except EOFError:
                 print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
+                return 2
+            except Exception as exc:  # the flush failed: never read keys typed earlier
+                print(f"aborted: could not clear the keys typed before the prompt ({exc})")
                 return 2
             if answer.strip() != "live":
                 print("aborted")
                 return 2
+    from .safety.acting import AgentActing
+
     try:
         return asyncio.run(_run_async(args, cfg))
     except KeyboardInterrupt:
         print("\nstopped (Ctrl+C); held keys released")
         return 130
+    except AgentActing as exc:
+        print(f"refusing --live: {exc}", file=sys.stderr)
+        return 2
 
 
 # ---------------------------------------------------------------------- replay
@@ -926,6 +1097,14 @@ def cmd_replay(args) -> int:
     from .brain import timing_table
     from .clock import ActionTiming
     from .telemetry import RunRecordError, iter_run
+
+    def emit(text: str, *, file: TextIO = sys.stdout) -> None:
+        # Redirected Windows streams may use a code page that can't represent the log.
+        try:
+            print(text, file=file)
+        except UnicodeEncodeError:
+            safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
+            print(safe, file=file)
 
     path = Path(args.run)
     if path.is_dir():
@@ -935,7 +1114,7 @@ def cmd_replay(args) -> int:
             default=None,
         )
         if latest is None:
-            print(f"no runs in {path}")
+            emit(f"no runs in {path}")
             return 1
         path = latest
     events = []
@@ -945,36 +1124,35 @@ def cmd_replay(args) -> int:
             events.append(event)
     except RunRecordError as exc:
         if not exc.unterminated or not events:
-            print(f"cannot replay {path}: {exc}", file=sys.stderr)
+            emit(f"cannot replay {path}: {exc}", file=sys.stderr)
             return 1
         incomplete = True
-        print(
+        emit(
             f"warning: {path}: {exc} at the end of the log; showing complete records only",
             file=sys.stderr,
         )
     except OSError as exc:
-        print(f"cannot replay {path}: {exc.strerror}", file=sys.stderr)
+        emit(f"cannot replay {path}: {exc.strerror}", file=sys.stderr)
         return 1
     timings = []
-    print(f"replay {path}")
+    emit(f"replay {path}")
     for ev in events:
         kind = ev["type"]
         if kind == "session":
-            print(f"session: provider={ev.get('provider')} decider={ev.get('decider')} live={ev.get('live')}")
+            emit(f"session: provider={ev.get('provider')} decider={ev.get('decider')} live={ev.get('live')}")
         elif kind == "turn":
-            print(f"[{ev['t']:7.3f}] turn {ev['turn']} frame #{ev['frame_seq']}")
+            emit(f"[{ev['t']:7.3f}] turn {ev['turn']} frame #{ev['frame_seq']}")
         elif kind == "turn_done":
             for line in (ev.get("text") or "").splitlines():
                 if line.strip():
-                    print(f"           | {line}")
+                    emit(f"           | {line}")
         elif kind == "timing":
             fields = {k: ev.get(k) for k in ActionTiming.__dataclass_fields__}
             timings.append(ActionTiming(**fields))
         elif kind == "run_done":
-            print(f"[{ev['t']:7.3f}] {ev['status']}: {ev.get('summary', '')}")
+            emit(f"[{ev['t']:7.3f}] {ev['status']}: {ev.get('summary', '')}")
     if timings:
-        print()
-        print(timing_table(timings))
+        emit("\n" + timing_table(timings))
     return 1 if incomplete else 0
 
 
@@ -1019,7 +1197,8 @@ def cmd_bench(args) -> int:
     )
     if args.provider:
         for _ in range(args.provider_n):
-            print(f"{args.provider}: {asyncio.run(_ping(args.provider, cfg))}")
+            _, message = asyncio.run(_ping(args.provider, cfg))
+            print(f"{args.provider}: {message}")
     return 0
 
 
@@ -1059,8 +1238,19 @@ STT_LANGUAGE_HELP = (
 )
 
 
+class _ExactArgs(argparse.ArgumentParser):
+    """No flag abbreviations: `--yes` is not `--yes-live` and `--no-c` is not
+    `--no-confirm` (public #63: a shortened flag could turn a run's checks off
+    past a rule that looks for the full name). Subcommands inherit it, since
+    argparse builds them from the parent's class."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _ExactArgs(
         prog="freefall",
         description="Voice-and-screen computer-use agent for macOS and Windows",
     )
@@ -1084,13 +1274,13 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
     r.add_argument("--provider", help="vendor:model, e.g. openrouter:google/gemini-3.1-flash-lite")
-    r.add_argument("--decider", help="local | openai:gpt-6-luna | structured:<provider> | jev")
+    r.add_argument("--decider", help="local | openai:gpt-6-luna | structured:<provider> | jev | nemotron")
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
-        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe or deepseek:asr, or "
+        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
         "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
@@ -1098,7 +1288,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
-    r.add_argument("--max-turns", type=int)
+    r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
@@ -1138,6 +1328,11 @@ def build_parser() -> argparse.ArgumentParser:
     lb = b.add_argument_group("bench live (FixtureApp, background mode, scripted WAV request)")
     lb.add_argument("--runs", type=int, default=10)
     lb.add_argument("--modes", default="live,planner", help="comma list: live, planner")
+    lb.add_argument(
+        "--clients",
+        default="headless",
+        help="comma list: headless, overlay (the client with the companion overlay the app shows)",
+    )
     lb.add_argument("--live-provider", default="gemini-live:gemini-4-live")
     lb.add_argument(
         "--planner", default="gemini-computer-use:gemini-3.5-flash-lite", help="provider for the planner loop"
@@ -1161,13 +1356,135 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.set_defaults(func=cmd_serve)
+    speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
+    speech.add_argument("action", choices=["install", "status", "remove"])
+    speech.add_argument(
+        "model",
+        nargs="?",
+        default="parakeet:v3",
+        choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
+    )
+    speech.set_defaults(func=cmd_speech_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
     from .update import add_parser as add_update_parser
 
     add_update_parser(sub)  # freefall update check|download (design: src/freefall/update.py)
+
+    notes = sub.add_parser("notes", help="per-app notes: instructions the model follows in one app only")
+    notes.add_argument("--config", help="TOML config path")
+    notes.add_argument("--json", action="store_true", help="one JSON object (Freefall.app reads it)")
+    nsub = notes.add_subparsers(dest="notes_cmd")
+    nsub.add_parser("list", help="show every app's notes (the default)")
+    na = nsub.add_parser("add", help='add a note for an app: freefall notes add Mail "Sign emails with Best, Sam"')
+    na.add_argument("app")
+    na.add_argument("text")
+    nr = nsub.add_parser("remove", help="forget every note for an app")
+    nr.add_argument("app")
+    nsub.add_parser("clear", help="forget all notes for all apps")
+    notes.set_defaults(func=cmd_notes)
     return p
+
+
+def _running_apps() -> list[tuple[str, str]]:
+    """(bundle file name, name macOS shows) for each running app; empty off
+    macOS or without AppKit."""
+    if sys.platform != "darwin":
+        return []
+    try:
+        from AppKit import NSWorkspace
+    except Exception:
+        return []
+    out = []
+    for running in NSWorkspace.sharedWorkspace().runningApplications():
+        shown, url = running.localizedName(), running.bundleURL()
+        if shown and url is not None:
+            out.append((str(url.lastPathComponent()), str(shown)))
+    return out
+
+
+def cmd_notes(args) -> int:
+    from .app_notes import MAX_APPS, MAX_CHARS, MAX_LINES, AppNotes, AppNotesError, shown_name_hint
+
+    try:
+        cfg = _config_from_args(args)
+    except ConfigError as exc:
+        if not getattr(args, "json", False):
+            raise
+        # Freefall.app shows this line in Settings instead of a silent failure.
+        message = f"The brain's config file has an error, so notes cannot be read or changed until it is fixed: {exc}"
+        print(json.dumps({"ok": False, "error": message, "app": None, "apps": {}, "enabled": True}))
+        return 2
+    store = AppNotes.in_data_dir(cfg.data_dir)
+    if getattr(args, "json", False):
+        return _notes_json(args, cfg, store)
+    try:
+        match args.notes_cmd or "list":
+            case "add":
+                app, lines = store.add(args.app, args.text)
+                print(f"{app}: {len(lines)} of {MAX_LINES} notes")
+                if shown := shown_name_hint(app, _running_apps()):
+                    print(
+                        f'note: macOS shows this app as "{shown}" here, and notes are matched by that name, '
+                        f'so these will not be used. Add them under it: freefall notes add "{shown}" "..."',
+                        file=sys.stderr,
+                    )
+            case "remove":
+                app = store.remove(args.app)
+                if app is None:
+                    print(f"no notes for {args.app.strip()}")
+                    return 1
+                print(f"removed the notes for {app}")
+            case "clear":
+                store.clear()
+                print("removed all app notes")
+            case _:
+                notes = store.all()
+                if not notes:
+                    print('no app notes yet: freefall notes add <App> "<note>"')
+                for app, lines in notes.items():
+                    print(f"{app}:")
+                    for line in lines:
+                        print(f"  - {line}")
+                print(
+                    f"(up to {MAX_APPS} apps, {MAX_LINES} notes each, {MAX_CHARS} characters per note; "
+                    f"stored in {store.path})"
+                )
+                if not cfg.app_notes:
+                    print("note: app_notes is off in the config, so these are not sent to the model")
+    except AppNotesError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _notes_json(args, cfg, store) -> int:
+    """One JSON object for Freefall.app (Settings > Privacy): the outcome, the
+    app name the notes are stored under, every app's notes, and whether notes
+    are sent at all. Exit 0 when the action worked. ASCII only (\\u escapes,
+    which Swift decodes): the output survives any locale's stdout encoding."""
+    from .app_notes import AppNotesError
+
+    out = {"ok": True, "error": None, "app": None, "apps": {}, "enabled": bool(cfg.app_notes)}
+    try:
+        match args.notes_cmd or "list":
+            case "add":
+                out["app"], _ = store.add(args.app, args.text)
+            case "remove":
+                out["app"] = store.remove(args.app)
+                if out["app"] is None:
+                    out.update(ok=False, error=f"no notes for {args.app.strip()}")
+            case "clear":
+                store.clear()
+    except AppNotesError as exc:
+        out.update(ok=False, error=str(exc))
+    try:
+        out["apps"] = store.all()  # what is stored now, also after a refused change
+    except AppNotesError as exc:
+        out.update(ok=False, error=out["error"] or str(exc))
+    print(json.dumps(out, ensure_ascii=True))
+    return 0 if out["ok"] else 1
 
 
 def serve_notes(cfg: Config) -> list[str]:
@@ -1269,6 +1586,12 @@ def cmd_serve(args):
         print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
         exit_with_app()
+    from .audio import local_speech
+
+    if local_speech.is_local(cfg.stt):
+        if why := local_speech.problem(cfg.stt):
+            print(f"note: push to talk will not work yet. {why}", flush=True)
+        local_speech.preload(cfg.stt)
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
@@ -1300,6 +1623,61 @@ def cmd_serve(args):
         raise
     except KeyboardInterrupt:
         return 0
+
+
+def cmd_speech_model(args):
+    """Short lines Freefall.app reads. status: "unavailable" (wrong Python), or
+    "needs-runtime" if the local-stt extra is missing, then "<spec>
+    ready|missing" per model. install: "progress 0.42" lines, then "ready"
+    or "error <why>". The local-stt extra ships with the brain; nothing here
+    installs Python packages."""
+    import signal
+    import threading
+
+    from .audio import local_speech
+
+    if args.action == "remove":
+        try:
+            local_speech.remove(args.model)
+        except local_speech.LocalSpeechError as exc:
+            print(f"error {exc}", flush=True)
+            return 1
+        print("missing", flush=True)
+        return 0
+    runtime = local_speech.runtime_available()
+    if args.action == "status":
+        if not local_speech.python_supported():
+            print("unavailable", flush=True)
+            print(local_speech.UNSUPPORTED, file=sys.stderr)
+            return 0
+        if not runtime:
+            print("needs-runtime", flush=True)
+        for spec in local_speech.MODELS:
+            print(spec, "ready" if runtime and local_speech.installed(spec) else "missing", flush=True)
+        return 0
+    # Cancel in the app is a SIGTERM: exit through the cleanup, which deletes
+    # the partial file.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    shown = -1
+
+    def progress(p):
+        nonlocal shown
+        if int(p * 100) > shown:
+            shown = int(p * 100)
+            print(f"progress {p:.2f}", flush=True)
+
+    try:
+        if not local_speech.python_supported():
+            raise local_speech.LocalSpeechError(local_speech.UNSUPPORTED)
+        if not runtime:
+            raise local_speech.LocalSpeechError(local_speech.NO_RUNTIME)
+        local_speech.install(args.model, progress)
+    except local_speech.LocalSpeechError as exc:
+        print(f"error {exc}", flush=True)
+        return 1
+    print("ready", flush=True)
+    return 0
 
 
 def cmd_mcp(args):

@@ -66,6 +66,21 @@ enum TaskBook {
             tasks.insert(TaskRecord(id: UUID().uuidString, run: key, title: t.title, state: t.state, started: now, ended: ended,
                                     mode: mode, notes: t.notes ?? []), at: 0)
         }
+        tasks = retainingHistory(tasks, session: session)
+    }
+
+    /// Keep the newest 200 finished records and this session's unfinished
+    /// runs. An unfinished record of an earlier session (the app or the brain
+    /// quit mid-task) never finishes, so it counts toward the 200 like a
+    /// finished one instead of staying forever.
+    static func retainingHistory(_ tasks: [TaskRecord], session: String?) -> [TaskRecord] {
+        let prefix = run(session: session, task: "")
+        var kept = 0
+        return tasks.filter { task in
+            if task.state == "active" || task.state == "queued", task.run?.hasPrefix(prefix) ?? false { return true }
+            kept += 1
+            return kept <= 200
+        }
     }
 
     /// The active task of this session (never a stale record from history).
@@ -129,6 +144,9 @@ final class AppState: ObservableObject {
                 active.close()
                 session = nil
                 status = .off
+                // Live sends no request that would reconnect: without a new
+                // session its open mic would stream to nothing.
+                if live { connect() }
             }
         }
     }
@@ -224,12 +242,17 @@ final class AppState: ObservableObject {
     @Published var voiceName: String { didSet { defaults.set(voiceName, forKey: "voiceName"); speechChanged() } }
     @Published var voiceRate: Double { didSet { defaults.set(voiceRate, forKey: "voiceRate"); speechChanged() } }
 
+    /// The Live model's voice plays only with Speak replies on (opt-in, off by
+    /// default) and never in a quiet session.
+    var liveVoice: Bool { voiceOn && !quietSessions }
+
     var speechSettings: SpeechSettings {
         SpeechSettings(enabled: voiceOn, engine: voiceEngine, voice: voiceName.isEmpty ? nil : voiceName, rate: voiceRate)
     }
 
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
+        session?.speakLive = liveVoice
         session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
     }
 
@@ -274,6 +297,14 @@ final class AppState: ObservableObject {
     /// The latest answer Freefall gave in words (Copy / Insert).
     @Published var answer: String?
     @Published var answerNote: String?
+    /// The card holds what went wrong (an error, a lost connection), not an
+    /// answer: it says so and offers no Insert.
+    @Published var answerIsProblem = false
+    /// Tries the brain again by itself after the connection drops.
+    let reconnectPolicy = ReconnectPolicy()
+    /// The try in progress after a drop; 0 when connected or not recovering.
+    private(set) var reconnectAttempt = 0
+    private var reconnectWork: DispatchWorkItem?
     let memory: MemoryStore
     let loginItem: LaunchAtLogin
     let microphones: AudioInputListing
@@ -286,11 +317,28 @@ final class AppState: ObservableObject {
     @Published var listening = false
     @Published var live = false
     @Published var liveDetail: String?
+    /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
+    @Published var speechModel: String {
+        didSet {
+            guard speechModel != oldValue else { return }
+            defaults.set(speechModel, forKey: "speechModel")
+            if !speechModel.isEmpty && live { endLive(notify: true) }
+            brainSettingsChanged()
+        }
+    }
     @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
     /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
     @Published var chatgptSignIn: ChatGPTPlan.SignIn = .unchecked
+    /// Onboarding's "Signed in on this Mac": each agent CLI's own status check (category only).
+    @Published var agentAccounts: [AgentCLI: AgentAccount] = [:]
+    /// The onboarding page a first run left off on (`OnboardingStep.key`), so a
+    /// relaunch (macOS asks to quit and reopen after Screen Recording) resumes there.
+    var onboardingResumeStep: String? {
+        get { defaults.string(forKey: "onboardingStep") }
+        set { defaults.set(newValue, forKey: "onboardingStep") }
+    }
     /// The first-run dry run: nil = not run, else what happened.
     @Published var demo: DemoState = .idle
 
@@ -357,6 +405,7 @@ final class AppState: ObservableObject {
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
+        speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
@@ -397,7 +446,10 @@ final class AppState: ObservableObject {
     var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
 
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage).serveArguments }
+    /// The voice is set to stay on this Mac: the Whisper server or a speech
+    /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
+    var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
+    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -428,10 +480,20 @@ final class AppState: ObservableObject {
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
-    var localBaseURL: String? {
+    var localBaseURL: String? { brainBaseURL(vendor: "ollama") }
+
+    /// A vendor's custom base URL as the brain will read it (environment, then
+    /// its config file); nil for the company's own API. The onboarding key
+    /// check sends the key there, as the brain will.
+    func brainBaseURL(vendor: String) -> String? {
         let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/freefall/config.toml")
-        return Disclosure.ollamaBaseURL(env: ProcessInfo.processInfo.environment,
-                                        configText: try? String(contentsOf: config, encoding: .utf8))
+        return Disclosure.baseURL(vendor: vendor, env: ProcessInfo.processInfo.environment,
+                                  configText: try? String(contentsOf: config, encoding: .utf8))
+    }
+
+    /// Who receives per-app notes (the planner only), named like the disclosure.
+    var notesRecipient: String? {
+        Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
     }
 
     var disclosureText: String {
@@ -525,6 +587,8 @@ final class AppState: ObservableObject {
 
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        reconnectWork?.cancel()  // a connect now replaces a scheduled retry
+        reconnectWork = nil
         let attempt = UUID()
         connectionAttempt = attempt
         session?.close()
@@ -542,6 +606,7 @@ final class AppState: ObservableObject {
             status = .unreachable(why)
             brainNote = why
             failPending(why)
+            endLiveWithoutSession()
             return
         }
         status = .connecting
@@ -551,10 +616,7 @@ final class AppState: ObservableObject {
             return
         }
         brainNote = brain.running ? nil : "Starting the brain"
-        let accounts = keyAccountsForBrain
-        let read = brainKeys
-        brain.ensure(brainURL: url.absoluteString, providerSpec: providerSpec, arguments: brainArguments,
-                     keys: { read(accounts) }) { [weak self] outcome in
+        ensureBrain(url.absoluteString) { [weak self] outcome in
             // A newer connect() owns the session now; this completion is stale.
             guard let self, self.connectionAttempt == attempt else { return }
             if case .failed = outcome { self.brainHealth(false) } else if outcome == .started { self.brainHealth(true) }
@@ -569,8 +631,28 @@ final class AppState: ObservableObject {
                 self.brainNote = why
                 self.status = .unreachable(why)
                 self.failPending(why)
+                self.endLiveWithoutSession()
+                if self.reconnectAttempt > 0 { self.recover(after: why) }  // a retry that failed: the next one
             }
         }
+    }
+
+    /// Starts the brain we own (or finds one running), then calls `done` on
+    /// the main queue; replaced in tests so no real brain starts.
+    lazy var ensureBrain: (String, @escaping (BrainProcess.Outcome) -> Void) -> Void = { [unowned self] url, done in
+        let accounts = self.keyAccountsForBrain
+        let read = self.brainKeys
+        self.brain.ensure(brainURL: url, providerSpec: self.providerSpec, arguments: self.brainArguments,
+                          keys: { read(accounts) }, done: done)
+    }
+
+    /// No session can open (the brain did not start, for example after a
+    /// mode change reconnected Live): Live turns off and closes the mic
+    /// instead of showing Listening with audio going nowhere.
+    private func endLiveWithoutSession() {
+        guard live else { return }
+        endLive(notify: false)
+        overlay.model.showError("No brain to talk to: Live is off")
     }
 
     /// A key or the model changed: restart the brain we started so it picks them up.
@@ -620,6 +702,7 @@ final class AppState: ObservableObject {
         session?.close()
         var cfg = SessionConfig()
         cfg.brainURL = url
+        cfg.ownerToken = brain.ownerToken(for: url)  // only the brain this app started
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
@@ -632,7 +715,7 @@ final class AppState: ObservableObject {
         overlay.setVisibleToCapture(letModelSeeFreefall)
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
-        cfg.speakLive = true
+        cfg.speakLive = liveVoice
         cfg.speech = speechSettings
         // Read only when the cloud voice is picked; it stays in this process.
         cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
@@ -646,6 +729,15 @@ final class AppState: ObservableObject {
             cfg.speechKey = { nil }
         }
         let s = ClientSession(config: cfg, overlay: overlay)
+        wire(s)
+        status = .connecting
+        session = s
+        s.start()
+    }
+
+    /// What the app does with a session's events. Separate from opening it,
+    /// so tests can drive a session that never connects anywhere.
+    func wire(_ s: ClientSession) {
         s.events.connected = { [weak self, weak s] created in
             guard let self, let s, self.session === s else { return }
             self.status = .connected
@@ -656,8 +748,12 @@ final class AppState: ObservableObject {
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
+            if self.reconnectAttempt > 0 {  // back after a drop: say so
+                self.reconnectAttempt = 0
+                self.notify(.reconnected, state: .done)
+            }
             // A reconnect keeps Live on, unless the voice now stays on this Mac.
-            if self.live && !self.voiceLocal && !self.voiceStaysLocal {
+            if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
                 s.startLive(provider: LiveProviders.forApp(self.liveProvider))
             } else if self.live {
                 self.endLive(notify: false)
@@ -666,9 +762,14 @@ final class AppState: ObservableObject {
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
+            // Only a connection that was up, or a retry, recovers by itself:
+            // a session refused before it opened (Drive without Input
+            // Monitoring) would only fail again.
+            let lost = self.status == .connected || self.reconnectAttempt > 0
             self.status = .unreachable(why)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
+            if lost { self.recover(after: why) }
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
@@ -687,12 +788,13 @@ final class AppState: ObservableObject {
         }
         s.events.error = { [weak self] e in
             if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
+            // The overlay shows the short line (ClientSession); when that
+            // line could not say it all, the card has the whole reason.
+            let n = CompanionNotice.error(code: e.code, message: e.message)
+            if n.full != n.short { self?.showProblem(n.full) }
         }
         s.events.clock = { [weak self] c in self?.clock(c) }
         s.events.log = { NSLog("Freefall: %@", $0) }
-        status = .connecting
-        session = s
-        s.start()
     }
 
     /// `replay`: History's "Replay in Dry-run". The title may have been written
@@ -781,7 +883,7 @@ final class AppState: ObservableObject {
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
-        if voiceLocal || voiceStaysLocal {
+        if voiceKeptLocal || voiceStaysLocal {
             wantsLive = false
             overlay.model.showError("Voice stays on this Mac: Live is off")
             return
@@ -866,6 +968,52 @@ final class AppState: ObservableObject {
         guard !t.isEmpty, forcedMode == nil else { return }  // the first-run dry run shows its own result
         answer = t
         answerNote = nil
+        answerIsProblem = false
+    }
+
+    /// What went wrong, in full, in the answer card ("What happened").
+    func showProblem(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        answer = t
+        answerNote = nil
+        answerIsProblem = true
+    }
+
+    /// The companion says it in a few words (40 characters at most), the
+    /// bubble next to it and the card say it in full.
+    func notify(_ n: CompanionNotice, state: BuddyState) {
+        overlay.model.set(state: state, text: n.short)
+        overlay.model.say(n.full)
+        showProblem(n.full)
+    }
+
+    /// The connection dropped: say so, and try again by itself on the
+    /// policy's schedule. After the last try it says it gave up, and the
+    /// next request (or Settings) tries again.
+    func recover(after why: String) {
+        guard disclosureAccepted else {
+            reconnectAttempt = 0
+            return
+        }
+        reconnectAttempt += 1
+        guard let delay = reconnectPolicy.delay(before: reconnectAttempt) else {
+            reconnectAttempt = 0
+            notify(.gaveUp(reason: why, tries: reconnectPolicy.tries), state: .error)
+            return
+        }
+        notify(.reconnecting(reason: why, attempt: reconnectAttempt, of: reconnectPolicy.tries), state: .error)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.reconnectAttempt > 0 else { return }
+            self.connect()
+        }
+        reconnectWork = work
+        scheduleReconnect(delay, work)
+    }
+
+    /// Runs a retry after its delay; replaced in tests so it runs at once.
+    lazy var scheduleReconnect: (Double, DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func copyAnswer() {
@@ -931,7 +1079,7 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
-        HistoryStore.save(tasks)
+        HistoryStore.save(tasks, session: brainSession)
         demoProgress(t)
     }
 
@@ -949,7 +1097,7 @@ final class AppState: ObservableObject {
         tasks[i].steps[j].act = c.disp
         tasks[i].steps[j].app = c.app
         tasks[i].steps[j].check = c.fb
-        HistoryStore.save(tasks)
+        HistoryStore.save(tasks, session: brainSession)
     }
 }
 
@@ -993,9 +1141,9 @@ enum HistoryStore {
         guard enabled, let d = try? Data(contentsOf: url) else { return [] }
         return (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
     }
-    static func save(_ t: [TaskRecord]) {
+    static func save(_ t: [TaskRecord], session: String?) {
         guard enabled else { return }
-        if let d = try? JSONEncoder().encode(Array(t.prefix(200))) { try? d.write(to: url, options: .atomic) }
+        if let d = try? JSONEncoder().encode(TaskBook.retainingHistory(t, session: session)) { try? d.write(to: url, options: .atomic) }
     }
 }
 
@@ -1018,6 +1166,11 @@ final class PermissionsModel: ObservableObject {
     func refresh() {
         screen = CGPreflightScreenCaptureAccess()
         accessibility = AXIsProcessTrusted()
+    }
+    /// Accessibility, Screen Recording and Microphone are all allowed (no prompt).
+    static var allGranted: Bool {
+        AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
+            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
     static func open(_ pane: String) {
         // macOS lists an app under a privacy setting only after the app has asked for it.

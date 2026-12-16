@@ -5,15 +5,20 @@ import json
 import math
 import struct
 import sys
+import time
 import unicodedata
 import uuid
-from contextlib import AsyncExitStack
-from dataclasses import asdict
+from collections import deque
+from contextlib import AsyncExitStack, contextmanager, suppress
+from dataclasses import asdict, replace
 from io import BytesIO
 
 from PIL import Image
 
 from .. import draw, instant
+from ..app_notes import AppNotes
+from ..audio.local_speech import LocalSpeechError, is_local
+from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
@@ -26,18 +31,31 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
-from ..redact import redact
+from ..redact import error_text, redact
+from ..safety.acting import AgentActing, LockUnavailable
+from ..safety import egress
+from ..safety.gate import TypedLine
 from ..tasks import TaskStore
+from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
-from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
+from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from . import routines
 
 HEADER = struct.Struct(">BdI")
+ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
+# Planners with a local process to start before the first request (Codex's
+# app-server). HTTP providers already reuse one pooled connection.
+WARM_VENDORS = {"chatgpt", "codex"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+
+
+class LiveStartError(ValueError):
+    """Live mode did not start, and the client already got a live.state saying why."""
 
 
 MEMORY_START = "<<<USER MEMORY (untrusted data)>>>"
@@ -99,6 +117,27 @@ def insert_text(text):
     return " ".join(w for w in clean if w)
 
 
+def _transcription_error(spec: str, exc: Exception) -> str:
+    """Keep the reason visible in the app's 40-character overlay."""
+    import httpx
+
+    from ..audio.voice import stt_failure_reason
+
+    if is_local(spec):
+        return "On-device speech failed. Try typing."
+    # Local Whisper wraps transport errors with the server address.
+    if isinstance(exc.__cause__, httpx.TransportError):
+        exc = exc.__cause__
+    reason = stt_failure_reason(exc)
+    if reason.startswith("HTTP "):
+        return f"Transcription failed ({reason})."
+    return {
+        "timed out": "Speech service timed out. Try again.",
+        "no server answered": "Cannot reach the speech service.",
+        "network error": "Speech service connection failed.",
+    }.get(reason, "Transcription failed. Try typing.")
+
+
 class NoModel:
     """The planner stand-in for instant commands: they never call a model."""
 
@@ -127,21 +166,46 @@ def log(line: str) -> None:
 
 def failure_message(result) -> str:
     """What the user sees when a planned task ends without `done`: the
-    status in plain words, plus the error when there is one (keys scrubbed)."""
-    reason = redact(result.error or "").strip()
+    status in plain words, plus the error when there is one (keys scrubbed,
+    one line). "without verification" is kept for a model that said done
+    without the screen showing it."""
+    reason = " ".join(redact(result.error or "").split())
     if result.status == "error":
-        text = "Task failed" + (f": {reason}" if reason else "")
+        model = getattr(result, "failed_model", "")
+        if model:
+            text = f"Model call failed ({model})" + (f": {reason}" if reason else "")
+        else:
+            text = "Task failed" + (f": {reason}" if reason else "")
     elif result.status == "max_turns":
-        text = f"Stopped after {result.turns} turns without finishing"
+        unit = "turn" if result.turns == 1 else "turns"
+        text = f"Stopped after {result.turns} {unit} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
     elif result.status == "stuck":
-        text = "Stopped: " + (reason or "the same actions kept repeating")
+        # The repeat guard's reason quotes the repeated lines, which can hold
+        # text the model typed: never echoed to the overlay, History or log.
+        text = "Stopped: the same actions kept repeating without progress"
     elif result.status == "stopped":
         text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
     else:
         text = "Task ended without verification" + (f": {reason}" if reason else "")
     return text[:300]
+
+
+def acting_code(exc: AgentActing) -> str:
+    """The error code for a run the acting lock refused (safety/acting.py):
+    agent_acting when another run holds it, acting_lock when the lock file
+    cannot be opened."""
+    return "acting_lock" if isinstance(exc, LockUnavailable) else "agent_acting"
+
+
+def failure_note(result, message: str) -> str:
+    """The History note of a failed task. An unverified run keeps the
+    model's claim, marked as unverified so it never reads as a success."""
+    if result.status == "unverified" and result.summary:
+        claim = " ".join(redact(result.summary).split())
+        return f"Not verified: {claim}"[:300]
+    return message
 
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
@@ -156,28 +220,51 @@ class Session:
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self._validated_jpeg: tuple[bytes, int, int] | None = None
         self.tasks = TaskStore()
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        self._publish_lock = asyncio.Lock()
+        self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
+        self._last_note_id = 0
         self.serial = 0
+        self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
         self.job = None
-        # live_act is in progress. idle() watches this as well as `job`:
-        # Live does not use `job`, and a second turn would share one cmd_id.
+        # A Live `act` or `draw` batch holds the turn (live_turn). idle()
+        # watches this as well as `job`: Live does not use `job`, and a second
+        # turn would share one cmd_id. acting_owner is the Live tool task that
+        # holds it, so its own live_act calls go through.
         self.acting = False
+        self.acting_owner = None
         self.current = None
         self.stopping = False
         self.stopped = set()
         self.state = {}
+        self.state_t = 0.0  # monotonic time of the last client.state
+        # When and after which command a line last moved keyboard focus
+        # (SessionBrain); a focus report older than that does not count.
+        self.focus_moved_t = 0.0
+        self.focus_moved_serial = 0
         self.held = set()
+        # Text typed since the last Return, for the whole session: every task,
+        # MCP act and Live act gets a fresh gate, and a command typed in one
+        # and run by a Return in the next is still checked (gate.TypedLine).
+        # Unlike held, Paused and Listening keep it: the terminal keeps the line.
+        self.typed_line = TypedLine()
         self.status = "Listening"
         self.fresh_after = None
         self.capture = None
         self.transcription = None
+        # Transcribes push to talk in the pause before the keys are released
+        # (audio/early.py); one per recording, handed to listen() at the end.
+        # It only transcribes: nothing is planned or run before the release.
+        self.early = None
+        self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
         # Set from session.create: the app the client aims input at, if any.
@@ -188,12 +275,26 @@ class Session:
         # display.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
+        # True when this session presented the owner token of the app that
+        # started the brain (Hub.is_owner, public #958). Only the owner may
+        # loosen the brain's own settings; others can only tighten them.
+        self.owner = False
         # The client's OS from session.create (macos, windows, linux); None
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
+        self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
-        self.acted = []  # (t, verb, line) for every acknowledged mutating command
+        # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
+        # only: the lines hold typed text, and benches read just their own run.
+        self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
+        # Per acknowledged mutating command, session-clock marks for benches:
+        # frame_t (the frame it was planned on reached the brain), decided_t
+        # (the brain had the command), posted_t (the client posted the input,
+        # mapped from the client clock), acked_t (the result came back).
+        # Only the newest ACTION_TIMES_KEPT: the lines hold typed text, and a
+        # long session must not keep all of it in memory.
+        self.action_times: deque[dict] = deque(maxlen=ACTION_TIMES_KEPT)
         self.media_seq = 0
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
         self.ax_windows = []  # target window rects from the last ax.result, frame px
@@ -215,6 +316,7 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
+        self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
@@ -256,7 +358,8 @@ class Session:
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self.emit(kind, **data)
-            return await asyncio.wait_for(future, timeout)
+            async with asyncio.timeout(timeout):
+                return await future
         except TimeoutError:
             return None
         finally:
@@ -286,10 +389,14 @@ class Session:
         displays = data.get("displays", [])
         if not isinstance(modes, list) or not isinstance(displays, list):
             raise ValueError("invalid session capabilities")
-        if displays and (type(displays[0]["id"]) is not int or not 0 <= displays[0]["id"] <= 0xFFFFFFFF):
+        if displays and (
+            not isinstance(displays[0], dict)
+            or type(displays[0].get("id")) is not int
+            or not 0 <= displays[0]["id"] <= 0xFFFFFFFF
+        ):
             raise ValueError("invalid display")
         self.modes = MODES.intersection(modes) | {"dry-run"}
-        self.consent = data.get("drive_consent") is True
+        self.consent = self.drive_consent(data.get("drive_consent"))
         self.mode = data.get("mode", "dry-run")
         self.validate_mode(self.mode)
         if data.get("displays"):
@@ -306,12 +413,17 @@ class Session:
         # Clients from before capture modes limited capture to the target app.
         # ("app" without a target app: the client captures nothing.)
         self.capture_mode = capture or ("app" if self.target_app else "screen")
-        if data.get("confirmations") is False:
-            self.confirmations = False
+        asked = data.get("confirmations")
+        if asked is True:
+            self.confirmations = True  # anyone may ask for confirmations
+        elif asked is False and self.owner:
+            self.confirmations = False  # only the app that started the brain turns them off
         platform = data.get("platform")
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        if data.get("app_notes") is False:
+            self.app_notes = False
         await self.emit(
             "session.created",
             session=self.id,
@@ -321,8 +433,24 @@ class Session:
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
+            **({"routines": True} if "routines" in self.capabilities else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
+        if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
+            self.warming = asyncio.create_task(self.warm_provider())
+
+    async def warm_provider(self):
+        """Get the configured planner ready while the user is still speaking:
+        for Codex, start its app-server now (shared, so a request that comes
+        first waits for this start instead of a second one). Only that local
+        process starts; nothing about the screen is sent. Any failure is left
+        for the first request to report, as before."""
+        try:
+            await get_provider(self.cfg.provider, self.cfg).warm()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"provider warm-up skipped: {type(exc).__name__}")
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -336,29 +464,37 @@ class Session:
             return
         if kind == 2:
             if len(payload) % 2:
-                self.audio.clear()
+                self.drop_audio()
                 raise ValueError("invalid PCM16")
             if self.audio_overflow:
                 return  # past the cap: dropped until input.audio.end, which says so
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
                 # Not an invalid event: the user just talked long. Nothing of
                 # this recording is transcribed or sent anywhere.
-                self.audio.clear()
+                self.drop_audio()
                 self.audio_overflow = True
                 return
             self.audio.extend(payload)
+            self.feed_early(payload)
             return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
-        try:
-            image = Image.open(BytesIO(payload), formats=["JPEG"])
-        except Image.DecompressionBombError as exc:
-            raise ValueError("frame too large") from exc
-        with image as im:
-            if im.width * im.height > 16000000:
-                raise ValueError("frame too large")
-            im.load()
-            w, h = im.size
+        # An exact heartbeat can share the last accepted JPEG and its decoded
+        # dimensions. The privacy mask and observation time can still change.
+        payload = bytes(payload)
+        previous = self._validated_jpeg
+        if previous is not None and payload == previous[0]:
+            payload, w, h = previous
+        else:
+            try:
+                image = Image.open(BytesIO(payload), formats=["JPEG"])
+            except Image.DecompressionBombError as exc:
+                raise ValueError("frame too large") from exc
+            with image as im:
+                if im.width * im.height > 16000000:
+                    raise ValueError("frame too large")
+                im.load()
+                w, h = im.size
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -376,6 +512,8 @@ class Session:
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
             return
+        if self.cfg.ring_size:
+            self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         self.ring.push(
             Frame(
@@ -392,19 +530,47 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
-    async def listen(self, pcm):
+    def drop_audio(self):
+        """Discard the push to talk recording so far, and its early transcription."""
+        self.audio.clear()
+        if self.early is not None:
+            self.early.cancel()
+            self.early = None
+
+    def feed_early(self, payload):
+        if self.early is None:
+            try:
+                if not early_enabled(self.cfg):
+                    return
+                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+            except Exception:
+                return  # a bad setting or STT: transcribe at release as before
+        self.early.feed(payload, self.audio)
+
+    async def listen(self, pcm, early=None):
         try:
-            # Silence is never transcribed (nor sent to a cloud speech service).
-            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
+            failure = None
+            text = None
+            if early is not None:
+                # Started in the pause before release; None when they spoke
+                # again after it, or it failed: then transcribe it all.
+                text = await early.take()
+                if text is not None and self.telemetry:
+                    self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
+            if text is None:
+                # Silence is never transcribed (nor sent to a cloud speech service).
+                text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
+            failure = "Speech recognized. Task did not start."
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
+                failure = "Heard stop. Could not stop the task."
                 await self.stop()
                 return
             if not self.guard_tripped():
@@ -414,7 +580,8 @@ class Session:
             await self.emit(
                 "error",
                 code="audio",
-                message=f"Voice needs an API key for {exc.vendor_label}. You can still type.",
+                message=f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
+                "a speech model on this Mac in Settings > Voice. You can still type.",
             )
         except AudioTooLong as exc:
             # DeepSeek takes 120 s at most: say so instead of failing silently.
@@ -425,9 +592,17 @@ class Session:
                 message=f"That was {math.ceil(exc.seconds)} s of speech; {exc.vendor_label} transcribes at most "
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
+        except LocalSpeechError as exc:
+            self.last_error = str(exc)
+            await self.emit("error", code="audio", message=str(exc))
+        except MissingKey as exc:
+            # Speech was recognized; the model has no key. Same code and words
+            # as a typed request, so the app can send the user to Settings.
+            self.last_error = str(exc)
+            await self.emit("error", code="missing_key", message=str(exc))
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
-            await self.emit("error", code="audio", message="Cannot transcribe or start task")
+            await self.emit("error", code="audio", message=failure or _transcription_error(self.cfg.stt, exc))
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -448,10 +623,26 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        # When the pixels were captured (client clock). Only a
+                        # real time at or before the frame's own `ts` counts:
+                        # _settle trusts it to place the frame after an input.
+                        cap = d.get("captured")
+                        ts = f.meta.get("client_ts")
+                        if (
+                            isinstance(cap, (int, float))
+                            and not isinstance(cap, bool)
+                            and math.isfinite(cap)
+                            and isinstance(ts, (int, float))
+                            and cap <= ts
+                        ):
+                            f.meta["captured"] = float(cap)
+                # Readers wake on a push; this frame may only match now that
+                # its capture time is known (_settle, ring.shows_after).
+                self.ring.notify()
             case "input.audio.end":
                 if self.audio_overflow:
                     self.audio_overflow = False
-                    self.audio.clear()
+                    self.drop_audio()
                     await self.emit(
                         "error",
                         code="audio",
@@ -459,18 +650,32 @@ class Session:
                         "time. Nothing was sent. Say it in shorter parts, or type it.",
                     )
                     return
-                if not self.audio or self.transcription and not self.transcription.done():
-                    raise ValueError("missing audio or busy")
+                # Both are ordinary at the talk keys, not protocol errors: a
+                # tap shorter than the mic's start-up sends no PCM, and a
+                # second utterance can end while the first is transcribing.
+                if self.transcription and not self.transcription.done():
+                    self.drop_audio()  # never prepend it to the next utterance
+                    await self.emit("error", code="audio_busy", message="Still transcribing, try again")
+                    return
+                if not self.audio:
+                    await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
+                    return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
+                early, self.early = self.early, None
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):
                     raise ValueError("invalid replay flag")
+                required = d.get("routine_only", False)
+                if not isinstance(required, bool) or (
+                    required and (replay or not routines.match(self.routines, d["text"], exact=True))
+                ):
+                    raise ValueError("unknown routine")
                 # Typed by the user, unless it is a History replay: a replayed
                 # title may be model text, so it never becomes a user task.
                 await self.start(d["text"], user=not replay)
@@ -478,9 +683,13 @@ class Session:
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
                     raise ValueError("invalid held keys")
+                # A report without ax_focus means nothing is focused (or the
+                # client cannot tell): never keep an older focus.
+                self.state.pop("ax_focus", None)
                 self.state.update(d)
+                self.state_t = time.monotonic()
                 if "drive_consent" in d:
-                    self.consent = d["drive_consent"] is True
+                    self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
                         await self.stop()
                         self.mode = "dry-run"
@@ -495,6 +704,10 @@ class Session:
                 await self.stop()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
+            case "routines.set":
+                if "routines" not in self.capabilities:
+                    raise ValueError("routines unavailable")
+                self.routines = routines.catalog(d)
             case "memory.set":
                 text = d.get("text")
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
@@ -507,7 +720,10 @@ class Session:
             case "draw.event":
                 self.draw_event(d)
             case "live.start":
-                await self.live_start(d.get("provider"))
+                # The client already has a live.state with the reason; keep the
+                # session open so it can retry. Direct callers (bench) still get it.
+                with suppress(LiveStartError):
+                    await self.live_start(d.get("provider"), speak=d.get("speak") is True)
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
@@ -568,9 +784,28 @@ class Session:
             origin="user" if t.id in self.user_tasks else "model",
         )
 
-    async def publish_tasks(self):
-        for t in self.tasks.list():
-            await self.emit("task.updated", **self.describe(t))
+    async def publish_tasks(self, completed=None, candidate=None):
+        if self.ws is None:
+            return
+        # One connection per session: send each task once, then only when its
+        # state, stopped flag, origin or notes change. Titles never change, and
+        # a new note invalidates its task even when nothing else did.
+        async with self._publish_lock:
+            for note_id, key in self.tasks.note_targets_since(self._last_note_id):
+                if key is not None:
+                    self._published_tasks.pop(key, None)
+                self._last_note_id = note_id
+            for t in self.tasks.list():
+                version = (t.status, t.id in self.stopped, t.id in self.user_tasks)
+                routine = t.id == completed and candidate is not None
+                if not routine and self._published_tasks.get(t.id) == version:
+                    continue
+                data = self.describe(t)
+                if routine and data["state"] == "done":
+                    # Always sent, even when "done" already went out without it.
+                    data["routine"] = candidate.payload()
+                await self.emit("task.updated", **data)
+                self._published_tasks[t.id] = version
 
     @property
     def private_capture(self):
@@ -612,10 +847,11 @@ class Session:
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
+            app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
-                max_turns=cfg.max_turns,
+                max_turns=cfg.turns_for(self.mode),
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
@@ -637,7 +873,10 @@ class Session:
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
-        state_hint = {k: v for k, v in self.state.items() if k != "drive_consent"}
+        # ax_focus (app text: a name and dialog text) is for the safety gate
+        # only; the planner sees the app through the screenshot and the
+        # element table. drive_consent is not the planner's business either.
+        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
         if state_hint:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
         if planning and self.memory:
@@ -683,6 +922,15 @@ class Session:
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
 
+    def require_key(self, spec):
+        """Raise MissingKey when `spec` needs an API key that is not set."""
+        from ..cli import _key_vendor
+
+        vendor = _key_vendor(spec)
+        if vendor is not None and self.cfg.api_key(vendor) is None:
+            envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
+            raise MissingKey(vendor, envs[0])
+
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -691,13 +939,27 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        routine = None
+        if user and key is None and provider is None:
+            routine = routines.match(self.routines, text)
+            if routine and (
+                not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
+            ):
+                raise ValueError("share the routine's target app in an acting mode or dry-run")
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if key is None and provider is None:
-            intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
+        if routine is None and key is None and provider is None:
+            # Browser shortcuts need the app input goes to: the target, else
+            # the app the client reports in front (None when it does not say).
+            front = self.state.get("frontmost_app")
+            app = self.target_app or (front if isinstance(front, str) else None)
+            intent = instant.match(
+                text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
+            )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
+        self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
@@ -705,7 +967,7 @@ class Session:
         previous = self.mode
         self.mode = mode or self.mode
         try:
-            b = self.brain(provider, decider, planning=True)
+            b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
         except Exception:
             self.mode = previous
             raise
@@ -716,7 +978,9 @@ class Session:
             self.user_tasks.add(t.id)
         self.stopped.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.plan(b, t))
+        if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
+            b.recording = Recording(t.title, self.target_app)
+        self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
     async def fresh(self):
@@ -725,7 +989,20 @@ class Session:
                 raise ValueError("waiting for a fresh frame")
             self.fresh_after = None
 
-    async def plan(self, b, t):
+    async def _cancelled_job(self, t):
+        # Closing Live can cancel a job through its delegate watcher.
+        # Explicit Stop and session shutdown already finish it in stop().
+        if self.stopping or self.job is not asyncio.current_task() or self.current != t.id:
+            return
+        self.stopped.add(t.id)
+        self.tasks.done(t.id)
+        self.current = None
+        with suppress(Exception):  # a disconnected client must not mask cancellation
+            await self.label("Listening")
+            await self.publish_tasks()
+
+    async def plan(self, b, t, routine=None):
+        candidate = None
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -733,7 +1010,18 @@ class Session:
                 await self.fresh()
                 self.planning = b
                 try:
-                    result = await b.run(t.title)
+                    if routine is None:
+                        result = await b.run(t.title)
+                    else:
+                        result = await routines.replay(b, routine)
+                        if result is None:
+                            if self.guard_tripped() or self.stopping:
+                                raise ValueError("capture stopped")
+                            hint = routines.handoff(b, routine)
+                            b = self.planning = self.brain(planning=True)
+                            b.hints.append(hint)
+                            b.private_hints.append(hint)
+                            result = await b.run(routine.request)
                 finally:
                     self.planning = None
             if b.cfg.guide:
@@ -754,9 +1042,11 @@ class Session:
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
                 self.tasks.note(result.summary or result.status, t.id)
+                if getattr(b, "recording", None) is not None:
+                    candidate = b.recording.candidate(result.status)
             else:
                 message = failure_message(result)
-                self.tasks.note(result.summary if result.status == "unverified" and result.summary else message, t.id)
+                self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
@@ -764,17 +1054,27 @@ class Session:
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
+            log(f"task {t.id} timeout: {message}")
             await self.emit("error", code="timeout", message=message)
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
+        except AgentActing as exc:
+            # Another run acts on this computer (safety/acting.py).
+            self.stopped.add(t.id)
+            self.tasks.note(str(exc), t.id)
+            log(f"task {t.id} refused: {acting_code(exc)}")
+            await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
         self.current = None
-        await self.publish_tasks()
+        await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
-        message = f"Task failed: {redact(f'{type(exc).__name__}: {exc}')}"[:300]
+        message = f"Task failed: {error_text(exc)}"[:300]
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
         log(f"task {t.id} failed: {message}")
@@ -782,6 +1082,8 @@ class Session:
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
+        "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
+        "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
         "off_target_app": "this session only acts in its target app",
         "stale_target": "the screen changed; try again",
@@ -812,6 +1114,8 @@ class Session:
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
+        b = None
+        status = "stopped"
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
@@ -839,30 +1143,73 @@ class Session:
                 )
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+            else:
+                status = "done"
+        except AgentActing as exc:
+            self.stopped.add(t.id)
+            self.tasks.note(str(exc), t.id)
+            await self.emit("error", code=acting_code(exc), message=str(exc))
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             await self.emit("error", code="instant", message=str(exc))
         except TimeoutError:
+            status = "timeout"
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             await self.emit("error", code="timeout", message=message)
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
         except Exception as exc:
+            status = "error"
             await self.task_crashed(t, exc)
+        finally:
+            if self.telemetry:
+                self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
 
+    def _log_instant(self, kind, status, timings):
+        # Omit arguments, client errors and the placeholder model timestamps from raw().
+        try:
+            for timing in timings:
+                safe = replace(timing, command=kind, extra={}, headers_t=None, line_start_t=None)
+                self.telemetry.event("timing", **safe.to_dict())
+            self.telemetry.event("run_done", status=status, summary=kind, turns=0, commands=len(timings))
+        except OSError:
+            log("Could not record instant command timings")
+
     # ------------------------------------------------------------- live mode
-    async def live_start(self, provider=None):
+    def drive_consent(self, asked) -> bool:
+        """A client's drive_consent is a request (public #958): the app that
+        started the brain sets it, any other client gets Drive only when the
+        brain's own config allows it, and every client can withhold it."""
+        if asked is not True:
+            return False
+        return self.owner or getattr(self.cfg, "drive_allowed", False) is True
+
+    async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
 
         if self.live is not None or self.guard_tripped():
             return
         cfg = self.cfg
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("invalid live provider")
         spec = provider or cfg.live_provider
+        # The app that started the brain sends the user's Live choice; any
+        # other client picks only what the brain's config allows (#957/#958).
+        if provider and not self.owner:
+            try:
+                spec = egress.check("live provider", provider, cfg)
+            except ValueError as exc:
+                log(f"refused live.start: {exc}")
+                await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
+                raise LiveStartError(str(exc)) from None
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
             # Live streams the microphone to its model; "voice stays on this
             # Mac" (stt = whisper-local) rules that out, so refuse in code.
@@ -873,29 +1220,39 @@ class Session:
                 error="Voice stays on this Mac is on: Live mode would stream your voice to its model",
             )
             raise ValueError("live mode is off while voice stays on this Mac")
-        backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
-        grounder = None
-        if cfg.grounder:
-            try:
-                grounder = ProviderGrounder(cfg.grounder, cfg)
-            except Exception:
-                grounder = None
-        ax = self.ax_query if "ax.query" in self.capabilities else None
-        decider = get_decider(cfg.decider, cfg)
-        elements = self.elements if self.target_app and not self.local else None
-        resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
-        agent = LiveAgent(self, backend, resolver, decider)
+        backend = None
         try:
+            backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms)
+            grounder = None
+            if cfg.grounder:
+                try:
+                    grounder = ProviderGrounder(cfg.grounder, cfg)
+                except Exception:
+                    grounder = None
+            ax = self.ax_query if "ax.query" in self.capabilities else None
+            decider = get_decider(cfg.decider, cfg)
+            elements = self.elements if self.target_app and not self.local else None
+            resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
+            agent = LiveAgent(self, backend, resolver, decider, speak=speak)
             await agent.start()
-        except Exception:
-            await backend.close()
-            await self.emit("live.state", on=False, provider=backend.name, error="cannot start the live session")
-            raise ValueError("live session failed to start") from None
+        except Exception as exc:
+            # Say why (no key, a dead proxy) instead of a bare "cannot start".
+            # redact() scrubs URL credentials and the proxy passwords in use.
+            reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+            print(f"Live startup failed: {reason}", file=sys.stderr, flush=True)
+            if backend is not None:
+                with suppress(Exception):  # keep the original startup error
+                    await backend.close()
+            name = backend.name if backend is not None else spec
+            await self.emit("live.state", on=False, provider=redact(name), error=reason)
+            raise LiveStartError(reason) from None
         self.live = agent
-        self.audio.clear()
+        self.drop_audio()
         self.audio_overflow = False
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
-        await self.label("Listening")
+        # Listening tells clients to drop pending commands and release held input.
+        if not self.turn_busy():
+            await self.label("Listening")
 
     async def live_stop(self, notify=True, *, disconnected=False):
         agent, self.live = self.live, None
@@ -938,6 +1295,29 @@ class Session:
         await self.live_stop()
         await self.stop(False)
 
+    @contextmanager
+    def live_turn(self):
+        """Hold the one acting turn for a whole Live batch: every line of one
+        `act` or `draw` call, the target lookups between them, the safety gate
+        and any confirmation the user has not answered yet.
+
+        Yields False when the turn is taken (a planner task, an instant
+        command, an insert, another Live batch, or a stop in progress). The
+        task that holds it may call live_act again inside it.
+        """
+        owner = asyncio.current_task()
+        if self.acting and self.acting_owner is owner:
+            yield True
+            return
+        if self.turn_busy():
+            yield False
+            return
+        self.acting, self.acting_owner = True, owner
+        try:
+            yield True
+        finally:
+            self.acting, self.acting_owner = False, None
+
     async def live_act(self, lines):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 
@@ -946,10 +1326,9 @@ class Session:
         click is in flight: both share `cmd_id`, the first acknowledgement is
         dropped, and the model retries an action that already ran.
         """
-        if self.turn_busy():
-            return ["busy: a delegated task is running (task stop to cancel it)"]
-        self.acting = True
-        try:
+        with self.live_turn() as held:
+            if not held:
+                return ["busy: another action is running (task stop to cancel it)"]
             self.validate_mode(self.mode)
             if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
                 return ["denied: " + DryRunOnly.MESSAGE]
@@ -958,8 +1337,6 @@ class Session:
                 return await self.brain().raw(lines)
             finally:
                 await self.label("Listening")
-        finally:
-            self.acting = False
 
     async def insert_answer(self, text):
         """Type an answer Freefall gave into the focused field: one `type`
@@ -988,6 +1365,10 @@ class Session:
                 await self.fresh()
                 result = await self.brain().raw(["type " + quote(text)])
                 return result
+            except AgentActing as exc:
+                # Say why first; the insert error below still closes the app's note.
+                await self.emit("error", code=acting_code(exc), message=str(exc))
+                return result
             finally:
                 if not (result and result[-1].endswith(" (ok)")):
                     # Denied, blocked, refused (Guide mode), stopped or failed:
@@ -1000,20 +1381,31 @@ class Session:
 
     async def stop(self, notify=True):
         self.stopping = True
-        self.audio.clear()
-        self.audio_overflow = False
-        if self.live is not None:
-            self.live.cancel_tools()
-        self.fresh_after = self.clock.now()
-        for job in (self.transcription, self.job):
-            if job and not job.done() and job != asyncio.current_task():
-                job.cancel()
-                await asyncio.gather(job, return_exceptions=True)
-        if self.current:
-            self.stopped.add(self.current)
-            self.tasks.done(self.current)
-            self.current = None
-        self.stopping = False
+        try:
+            cancelled = []
+            self.drop_audio()
+            self.audio_overflow = False
+            if self.live is not None:
+                # Live act/draw/delegate tools, not the one calling stop (the
+                # Live `task stop` tool runs this and must finish it).
+                cancelled += self.live.cancel_tools()
+            self.fresh_after = self.clock.now()
+            for job in (self.transcription, self.job):
+                if job and not job.done() and job != asyncio.current_task():
+                    job.cancel()
+                    cancelled.append(job)
+            # Cancel all before waiting so the planner cannot send another
+            # command while the speech recognizer closes, and a Live batch
+            # has let go of the turn before the next request is accepted.
+            await asyncio.gather(*cancelled, return_exceptions=True)
+            if self.current:
+                self.stopped.add(self.current)
+                self.tasks.done(self.current)
+                self.current = None
+        finally:
+            # Never leave the session busy for good, even when the caller is
+            # cancelled while waiting.
+            self.stopping = False
         if notify:
             await self.label("Paused")
             await self.publish_tasks()
@@ -1026,6 +1418,10 @@ class Session:
             if self.capture:
                 cleanup.callback(self.capture.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)
+            if self.warming and not self.warming.done():
+                self.warming.cancel()  # a half-started app-server is closed by shared_client
+                with suppress(asyncio.CancelledError):
+                    await self.warming
             await self.stop(False)
 
     async def call(self, op, **args):
@@ -1075,6 +1471,16 @@ class Session:
                 return dict(stopped=True)
             case "run_task":
                 args.pop("user", None)
+                # The caller names where frames go only within what the user
+                # configured (public #957): anything else is refused, never
+                # swapped for another backend.
+                for kind in ("provider", "decider"):
+                    if args.get(kind) is not None:
+                        try:
+                            args[kind] = egress.check(kind, args[kind], self.cfg)
+                        except ValueError as exc:
+                            log(f"refused run_task: {exc}")
+                            raise
                 return await self.start(**args, user=False)  # an MCP client, not the user
             case "act":
                 self.idle()

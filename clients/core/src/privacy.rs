@@ -11,7 +11,7 @@
 //! everything under them are never listed. The OS crates normalize roles
 //! (UI Automation control types, AT-SPI roles) before calling in here.
 
-use crate::protocol::AxElement;
+use crate::protocol::{AxElement, DisplayInfo};
 
 /// One app instance. A pid alone can be reused; the start time pins it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +79,29 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let x2 = (a[0] + a[2]).min(b[0] + b[2]);
     let y2 = (a[1] + a[3]).min(b[1] + b[3]);
     (x2 > x1 && y2 > y1).then_some([x1, y1, x2 - x1, y2 - y1])
+}
+
+/// Windows lists windows topmost first. For the first visible window of
+/// this app instance, pick the display showing the largest part of it.
+/// On equal areas keep the earlier display (primary first).
+pub(crate) fn private_display(binding: TargetBinding, displays: &[DisplayInfo], windows: &[WindowInfo]) -> Option<u32> {
+    for window in windows.iter().filter(|w| w.owner == binding && w.on_screen) {
+        let mut best = None;
+        let mut area = 0.0;
+        for d in displays {
+            let [x, y] = d.origin;
+            if let Some([_, _, w, h]) = intersect(window.rect, [x, y, d.width_pt, d.height_pt])
+                && w * h > area
+            {
+                area = w * h;
+                best = Some(d.id);
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
 }
 
 /// Decide what one frame may show.
@@ -187,8 +210,9 @@ pub struct AxNode {
 }
 
 pub const MAX_ELEMENTS: usize = 150;
-const CONTROLS: [&str; 11] = [
-    "button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox", "slider",
+const CONTROLS: [&str; 13] = [
+    "button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox", "slider", "document",
+    "terminal",
 ];
 const CONTENT: [&str; 2] = ["text", "image"];
 
@@ -299,6 +323,32 @@ mod tests {
                 windows: None
             }
         );
+    }
+
+    #[test]
+    fn private_display_follows_the_top_window_of_the_bound_instance() {
+        let display = |id, origin| DisplayInfo {
+            id,
+            origin,
+            width_pt: 1280.0,
+            height_pt: 800.0,
+            scale: 1.0,
+        };
+        let displays = [display(1, [0.0, 0.0]), display(7, [-1280.0, -200.0])];
+        let win = |owner, rect, on_screen| WindowInfo { owner, rect, on_screen };
+        let primary = [50.0, 50.0, 800.0, 500.0];
+        let windows = [
+            win(OTHER, primary, true),
+            win(REUSED, primary, true),
+            win(APP, primary, false),
+            win(APP, [10.0, -150.0, 100.0, 50.0], true), // gap between displays
+            win(APP, [-320.0, 50.0, 400.0, 200.0], true),
+            win(APP, primary, true),
+        ];
+        assert_eq!(private_display(APP, &displays, &windows), Some(7));
+        assert_eq!(private_display(APP, &displays, &windows[..4]), None);
+        let tie = win(APP, [-100.0, 10.0, 200.0, 50.0], true);
+        assert_eq!(private_display(APP, &displays, &[tie]), Some(1));
     }
 
     #[test]

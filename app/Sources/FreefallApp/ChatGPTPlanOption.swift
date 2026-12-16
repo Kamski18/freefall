@@ -81,6 +81,32 @@ extension AppState {
         }
     }
 
+    /// Onboarding's agent page: run every agent CLI's own status command at
+    /// once (`codex login status`, `claude auth status`, `agy login --status`),
+    /// each with its own deadline. Only categories are kept; no credential
+    /// file of any of them is opened. Codex's answer also updates the ChatGPT plan state.
+    func checkAgentAccounts() {
+        let env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let nvm = (try? FileManager.default.contentsOfDirectory(atPath: home + "/.nvm/versions/node"))?
+                .map { "\(home)/.nvm/versions/node/\($0)/bin" } ?? []
+            let found = AgentAccounts.detect(env: env, home: home, nvmBins: nvm)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.agentAccounts = found
+                switch found[.codex] {
+                case .signedIn?: self.chatgptSignIn = .chatgpt
+                case .apiKeyOnly?: self.chatgptSignIn = .apiKey
+                case .signedOut?: self.chatgptSignIn = .signedOut
+                case .missing?: self.chatgptSignIn = .missing
+                default: self.chatgptSignIn = .unknown
+                }
+            }
+        }
+    }
+
     private static func loginStatus(_ codex: String, env: [String: String], home: String) -> ChatGPTPlan.SignIn {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: codex)

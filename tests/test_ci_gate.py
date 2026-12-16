@@ -105,6 +105,22 @@ def test_leak_patterns(gate):
     assert not gate.EMAIL.search("cargo-deny" + "@" + "0.22.1")  # a version, not an address
 
 
+def test_conflict_markers_are_found(gate, tmp_path):
+    ours, base, mid, theirs = "<" * 7, "|" * 7, "=" * 7, ">" * 7
+    text = f"intro\n{ours} HEAD\nmine\n{base} base\nold\n{mid}\nyours\n{theirs} origin/main\nend\n"
+    found = gate.conflict_problems(text, "docs/safety.md")
+    assert [p.split(": ", 1)[0] for p in found] == ["docs/safety.md:2", "docs/safety.md:4", "docs/safety.md:8"]
+    # A bare marker line with nothing after it counts too.
+    assert gate.conflict_problems(f"{ours}\nx\n{theirs}\n", "a.py") != []
+    # Markdown headings, diff hunks in prose and arrows are not markers.
+    clean = f"Title\n{mid}\n\n    {ours} indented in a code block\nx <<<<<<<< y\n{'>' * 8} eight\n-> and >> stay\n"
+    assert gate.conflict_problems(clean, "README.md") == []
+
+
+def test_the_repo_has_no_conflict_markers(gate):
+    assert gate.conflicts() == []
+
+
 def load_script(name):
     spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / "ci" / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
@@ -147,3 +163,12 @@ def test_windows_skip_list_names_only_tests_that_exist():
         if name not in names:
             missing.append(node_id)
     assert missing == []
+
+
+@pytest.mark.parametrize("key", ["  a:  # the only job\n", "  a :\n"])
+def test_a_job_key_written_plainly_still_needs_a_timeout(gate, tmp_path, key):
+    """YAML lets a job key carry a comment or a space before the colon. The gate
+    must still see the job, or a missing timeout hides behind that spelling."""
+    text = GOOD.replace("  a:\n", key).replace("    timeout-minutes: 5\n", "")
+    problems = problems_of(gate, tmp_path, text)
+    assert any("job a has no timeout-minutes" in p for p in problems), problems

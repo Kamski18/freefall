@@ -11,6 +11,7 @@ import json
 import os
 import time
 import uuid
+from codecs import BOM_UTF8
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,9 @@ def iter_run(path: str | Path) -> Iterator[dict[str, Any]]:
     """Read events in order, identifying a possibly interrupted final write."""
     with Path(path).open("rb") as fh:
         for lineno, row in enumerate(fh, 1):
+            # Windows PowerShell may prepend a BOM to the file, never to each record.
+            if lineno == 1:
+                row = row.removeprefix(BOM_UTF8)
             if not row.strip():
                 continue
             unterminated = not row.endswith(b"\n")

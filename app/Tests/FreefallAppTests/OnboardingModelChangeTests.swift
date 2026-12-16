@@ -65,6 +65,22 @@ import Testing
     #expect(AppState(store: store).voiceOn)
 }
 
+/// The Live model's voice follows Speak replies: off by default, on only for
+/// someone who turned spoken replies on, and never in a quiet session.
+@MainActor
+@Test func liveVoiceIsOptInLikeSpokenReplies() {
+    let suite = "ai.freefall.app.live-voice-default-tests"
+    guard let store = UserDefaults(suiteName: suite) else { return }
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    #expect(!AppState(store: store).liveVoice)
+    store.set(true, forKey: "voiceOn")
+    let on = AppState(store: store)
+    #expect(on.liveVoice)
+    on.quietSessions = true
+    #expect(!on.liveVoice)
+}
+
 /// Tests run in parallel: each passes its own store, and the global
 /// `AppState.store` is neither read nor written by that state.
 @MainActor

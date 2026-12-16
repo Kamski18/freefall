@@ -83,15 +83,15 @@ step "Signature"
 step "Leak check"
 "$HOST_PY" "$HELPER" leaks --app "$APP"
 
-notarize() {  # file
+notarize() (  # file
   NOTARY_ARGS="$("$HOST_PY" "$HELPER" plan --field notary)"
-  # One argument per line (a key path may contain spaces).
-  OLDIFS="$IFS"; IFS='
+  # One argument per line. Treat any wildcard characters in paths literally.
+  IFS='
 '
+  set -f
   # shellcheck disable=SC2086
   xcrun notarytool submit "$1" $NOTARY_ARGS --wait --timeout 30m
-  IFS="$OLDIFS"
-}
+)
 
 if [ "$MODE" = notarize ]; then
   step "Notarize and staple the app"

@@ -41,9 +41,9 @@ enum Connect {
         // --tts system|openai|off: speak `say` lines (off by default here).
         switch args.options["tts"] {
         case nil, "off": break
-        case "system": cfg.speech = SpeechSettings(engine: .system)
+        case "system": cfg.speech = SpeechSettings(enabled: true, engine: .system)
         case "openai":
-            cfg.speech = SpeechSettings(engine: .openai)
+            cfg.speech = SpeechSettings(enabled: true, engine: .openai)
             cfg.speechKey = { ProcessInfo.processInfo.environment["OPENAI_API_KEY"] }
         case let t?: fail("unknown --tts '\(t)' (system|openai|off)")
         }

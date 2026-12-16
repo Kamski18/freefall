@@ -242,7 +242,7 @@ def test_run_with_a_remote_local_stt_url_exits_with_a_plain_message(tmp_path, mo
     monkeypatch.setenv("FREEFALL_WHISPER_LOCAL_BASE_URL", "http://203.0.113.7:8178/v1")
     _fake_capture(monkeypatch)
     conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path}"\nruns_dir = "{tmp_path / "runs"}"\n')
+    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
     wav = tmp_path / "x.wav"
     write_wav(wav, b"\0\0" * 1600, 16000)
     with pytest.raises(SystemExit, match="must listen on 127.0.0.1"):
@@ -271,6 +271,8 @@ def test_whisper_local_is_the_default_loopback_spec():
     assert stt.base_url == "http://127.0.0.1:8178/v1" and stt.language == "es"
     assert make_stt("whisper-local:Systran/faster-whisper-small", cfg).model == "Systran/faster-whisper-small"
     assert voice_stays_local(cfg) and not voice_stays_local(Config())
+    for spec in ("parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"):
+        assert voice_stays_local(Config(stt=spec)), spec
 
 
 def test_local_transcription_sends_language_and_16k_audio_and_no_key(offline, whisper, tmp_path, monkeypatch):
@@ -372,9 +374,27 @@ def test_doctor_prints_the_voice_line(offline, whisper, capsys, monkeypatch):
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
     monkeypatch.setattr(cli, "_port_open", lambda *a: False)
+    # No real codex, claude or agy runs in tests.
+    monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("not used", None))
+    monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])
     assert main(["doctor", "--stt", "whisper-local", "--stt-language", "es"]) == 0
     out = capsys.readouterr().out
     assert "Voice (speech-to-text): whisper-local, audio stays on this Mac: answers at" in out
+
+
+def test_doctor_checks_on_device_stt_models(monkeypatch):
+    from freefall.audio import local_speech
+
+    monkeypatch.setattr(local_speech, "problem", lambda spec: f"The speech model {spec} is not downloaded.")
+    line, fix = voice_check(Config(stt="parakeet:v3"))
+    assert "sent to" not in line
+    assert "audio stays on this device: not ready" in line
+    assert fix == "The speech model parakeet:v3 is not downloaded."
+
+    monkeypatch.setattr(local_speech, "problem", lambda spec: None)
+    line, fix = voice_check(Config(stt="parakeet:v3"))
+    assert "audio stays on this device: ready" in line
+    assert fix is None
 
 
 # ------------------------------------------------- multilingual local checks
@@ -443,7 +463,7 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
     script.write_text('press cmd+t\ndone "opened a new tab"\n')
     monkeypatch.setenv("FREEFALL_FAKE_SCRIPT_FILE", str(script))
     conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path}"\nruns_dir = "{tmp_path / "runs"}"\n')
+    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
     _fake_capture(monkeypatch)
     code = main(
         [
@@ -641,7 +661,14 @@ def test_session_created_reports_whether_voice_stays_local():
         )
         return next(e for e in ws.sent if e["type"] == "session.created")
 
-    for stt, want in (("whisper-local", True), ("openai:gpt-4o-mini-transcribe", False), ("fake:x", False)):
+    # A speech model the brain runs itself (public #115) keeps the voice here too.
+    cases = (
+        ("whisper-local", True),
+        ("parakeet:v3", True),
+        ("openai:gpt-4o-mini-transcribe", False),
+        ("fake:x", False),
+    )
+    for stt, want in cases:
         ev = asyncio.run(created(stt))
         assert ev["data"]["voice_local"] is want, stt
         assert not list(validator.iter_errors(ev)), ev

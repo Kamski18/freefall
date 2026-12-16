@@ -35,6 +35,18 @@ import Testing
         #expect(BrainLaunch.childEnvironment(base: [:], keys: [:])["FREEFALL_APP_KEYS"] == "")
     }
 
+    @Test func ownerTokenIsFreshAndOnlyInTheChildEnvironment() {
+        let a = BrainLaunch.newOwnerToken(), b = BrainLaunch.newOwnerToken()
+        #expect(a.count == 64 && b.count == 64 && a != b)
+        #expect(a.allSatisfy { $0.isHexDigit })
+        let env = BrainLaunch.childEnvironment(base: ["PATH": "/usr/bin"], keys: [:], ownerToken: a)
+        #expect(env[BrainLaunch.ownerTokenEnv] == a)
+        // A token inherited from the app's own environment never reaches a brain.
+        let stale = BrainLaunch.childEnvironment(base: [BrainLaunch.ownerTokenEnv: b], keys: [:])
+        #expect(stale[BrainLaunch.ownerTokenEnv] == nil)
+        #expect(BrainLaunch.childEnvironment(base: [BrainLaunch.ownerTokenEnv: b], keys: [:], ownerToken: a)[BrainLaunch.ownerTokenEnv] == a)
+    }
+
     @Test func keyFingerprintChangesWithTheKey() {
         let a = BrainLaunch.fingerprint(["OPENROUTER_API_KEY": "one"])
         #expect(a == BrainLaunch.fingerprint(["OPENROUTER_API_KEY": "one", "OPENAI_API_KEY": ""]))
@@ -162,6 +174,15 @@ import Testing
         #expect(BrainLaunch.Voice.staysLocal(brainReported: new.voice_local))
         let old = try JSONDecoder().decode(SessionCreated.self, from: Data(#"{"session":"s","brain":"b"}"#.utf8))
         #expect(old.voice_local == nil && !BrainLaunch.Voice.staysLocal(brainReported: old.voice_local))
+
+    }
+
+    @Test func passesTheSpeechToTextChoice() throws {
+        let c = try BrainLaunch.command(install: .init(python: "/x/py", root: "/x"), bundlePath: app, uvCandidates: [],
+                                        host: "127.0.0.1", port: 1, providerSpec: "fake:demo",
+                                        extraArguments: BrainLaunch.Voice(local: true, model: LocalSpeechModel.all[0].id).serveArguments,
+                                        exists: { $0 == "/x/py" })
+        #expect(Array(c.arguments.suffix(4)) == ["--provider", "fake:demo", "--stt", "parakeet:v3"])
     }
 
     @Test func fallsBackToUvThenExplains() throws {

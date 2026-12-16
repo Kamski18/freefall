@@ -60,8 +60,14 @@ class AnthropicProvider:
         ):
             kind = ev.get("type")
             if kind == "content_block_delta":
-                delta = ev.get("delta", {})
-                text = delta.get("text") if delta.get("type") == "text_delta" else None
+                delta = ev.get("delta")
+                if not isinstance(delta, dict):
+                    raise ProviderError("Anthropic sent an invalid content block delta")
+                if delta.get("type") != "text_delta":
+                    continue
+                text = delta.get("text")
+                if not isinstance(text, str):
+                    raise ProviderError("Anthropic sent an invalid content block delta")
                 if text:
                     self.timing.mark_token()
                     yield text

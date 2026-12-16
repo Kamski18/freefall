@@ -201,7 +201,9 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     };
     assert_eq!(target.pid, fx.pid);
 
-    let mut b = win::backends(Some(target)).unwrap();
+    // A Background session: focus-stealing UIA actions are refused (#747);
+    // typing (SetValue) and pressing (Invoke) still run.
+    let mut b = win::backends(Some(target), true).unwrap();
     let trees = Rc::new(RefCell::new(Vec::new()));
     let reads = Rc::new(RefCell::new(Vec::new()));
     let frames = Rc::new(RefCell::new(Vec::new()));
@@ -308,11 +310,19 @@ fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {
         return;
     }
+    // Each step is logged first, so a crash in native code names its call.
+    eprintln!("capture e2e: backends");
     win::init().unwrap();
-    let mut b = win::backends(None).unwrap();
+    let mut b = win::backends(None, false).unwrap();
     let bounds = b.capture.display_bounds(1).unwrap();
+    eprintln!("capture e2e: display 1 is {bounds:?}, grabbing");
     let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+<<<<<<< HEAD
     let f = b.capture.grab(1, &plan).unwrap().unwrap();
+=======
+    let f = b.capture.grab(1, &plan).unwrap();
+    eprintln!("capture e2e: frame {}x{}", f.width, f.height);
+>>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
@@ -381,7 +391,7 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
         }
     };
     assert_eq!(target.pid, fx.pid);
-    let mut b = win::backends(Some(target)).unwrap();
+    let mut b = win::backends(Some(target), false).unwrap();
     // SAFETY: reads key state only.
     let lshift_down = || unsafe { GetAsyncKeyState(0xA0) } < 0;
 

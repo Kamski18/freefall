@@ -194,7 +194,8 @@ fn xvfb_end_to_end() {
     // 7. The whole client against the real brain (fake model), Private mode.
     if let Ok(python) = std::env::var("FREEFALL_PYTHON") {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-        let data = root.join(".scratch/fake-brain-linux");
+        let fixture = PathBuf::from(std::env::var_os("FREEFALL_FIXTURE_STATUS").unwrap());
+        let data = fixture.parent().unwrap().join("brain");
         std::fs::create_dir_all(&data).unwrap();
         let mut brain = Command::new(python)
             .arg(root.join("clients/scripts/fake_brain.py"))

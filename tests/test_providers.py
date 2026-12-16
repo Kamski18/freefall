@@ -232,6 +232,62 @@ def test_working_folder_config_cannot_pick_where_voice_or_screen_go(tmp_path, mo
     assert explicit.stt == "deepseek:asr" and explicit.provider == "deepseek:deepseek-flash"
 
 
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        # Live mode streams screen frames and the microphone to this company.
+        ("live_provider", "openai-realtime:gpt-realtime"),
+        # The grounder gets screen crops to find what Live points at.
+        ("grounder", "openrouter:some/other-model"),
+        # Session logs and run records must not land in a folder the repo
+        # controls, where they could be committed and pushed.
+        ("data_dir", "repo-data"),
+        ("runs_dir", "repo-runs"),
+        ("log_sessions", True),
+        # Which display is captured, and the frame guard's allowed box.
+        ("display", 2),
+        ("pointer_guard_box", "0,0,4000,4000"),
+    ],
+)
+def test_working_folder_config_cannot_pick_where_frames_voice_or_logs_go(tmp_path, monkeypatch, capsys, key, value):
+    import freefall.config as config
+
+    monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(f"FREEFALL_{key.upper()}", raising=False)
+    literal = "true" if value is True else str(value) if isinstance(value, int) else f'"{value}"'
+    (tmp_path / "freefall.toml").write_text(f"max_turns = 3\n{key} = {literal}\n", encoding="utf-8")
+    cfg = load_config()
+    assert cfg.max_turns == 3  # harmless settings still apply
+    assert getattr(cfg, key) == getattr(Config(), key)
+    assert f"ignoring {key} from ./freefall.toml" in capsys.readouterr().err
+    # An explicit --config path keeps full trust.
+    assert getattr(load_config(tmp_path / "freefall.toml"), key) == value
+
+
+@pytest.mark.parametrize(
+    "cwd_list, expected",
+    [
+        ("[]", ["com.1password.app", "com.bank.app"]),  # cannot wipe the user's exclusions
+        ('["com.bank.app", "com.chat.app"]', ["com.1password.app", "com.bank.app", "com.chat.app"]),  # adds only
+    ],
+)
+def test_working_folder_config_only_adds_capture_exclusions(tmp_path, monkeypatch, cwd_list, expected):
+    import freefall.config as config
+
+    user = tmp_path / "user.toml"
+    user.write_text('exclude_bundle_ids = ["com.1password.app", "com.bank.app"]\n', encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FREEFALL_EXCLUDE_BUNDLE_IDS", raising=False)
+    (tmp_path / "freefall.toml").write_text(f"exclude_bundle_ids = {cwd_list}\n", encoding="utf-8")
+    assert load_config().exclude_bundle_ids == expected
+    # An explicit --config path keeps full trust: it replaces the list.
+    assert load_config(tmp_path / "freefall.toml").exclude_bundle_ids == (
+        [] if cwd_list == "[]" else ["com.bank.app", "com.chat.app"]
+    )
+
+
 def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
     monkeypatch.delenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", raising=False)
     cfg = Config()
@@ -251,6 +307,90 @@ def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
     monkeypatch.setenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", "1")
     cfg.base_urls["x"] = "http://192.168.1.10:11434/v1"
     assert cfg.base_url("x") == "http://192.168.1.10:11434/v1"
+
+
+@pytest.fixture(params=["gemini", "gemini-computer-use"])
+def gemini_provider(request, monkeypatch):
+    return get_provider(f"{request.param}:gemini-4-neon", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+
+
+def gemini_reply(*chunks):
+    return sse([{"candidates": [{"content": {"parts": [{"text": text} for text in chunks]}}]}])
+
+
+@pytest.mark.parametrize("status", [200, 429, 502])
+def test_gemini_does_not_retry_http_400_in_error_text(mock, gemini_provider, status):
+    def handler(request):
+        if len(seen) > 1:
+            return gemini_reply("ready")  # A spurious retry would hide the original failure.
+        message = "HTTP 400 from an earlier request"
+        if status == 200:
+            return sse([{"error": {"status": message}}])
+        return httpx.Response(status, json={"error": {"message": message}})
+
+    seen = mock(handler)
+    with pytest.raises(ProviderError, match="HTTP 400 from an earlier request"):
+        collect(gemini_provider)
+    assert len(seen) == 1
+    assert collect(gemini_provider)
+    assert seen[1].content == seen[0].content
+
+
+@pytest.mark.parametrize("failure", [ProviderError, asyncio.CancelledError])
+def test_gemini_failed_fallback_keeps_thinking_for_the_next_turn(mock, gemini_provider, failure):
+    def handler(request):
+        if len(seen) == 2 and failure is asyncio.CancelledError:
+            raise asyncio.CancelledError
+        if len(seen) <= 2:
+            return httpx.Response(400, json={"error": {"message": "Invalid request"}})
+        return gemini_reply("ready")
+
+    seen = mock(handler)
+    with pytest.raises(failure):
+        collect(gemini_provider)
+    assert len(seen) == 2
+
+    assert collect(gemini_provider)
+    assert len(seen) == 3
+    assert seen[2].content == seen[0].content
+
+
+def test_gemini_blank_retry_does_not_disable_thinking(mock, gemini_provider):
+    replies = iter([httpx.Response(400), gemini_reply(" ", "\t\n"), gemini_reply("ready")])
+    seen = mock(lambda request: next(replies))
+
+    assert not "".join(collect(gemini_provider)).strip()
+    assert len(seen) == 2
+    assert collect(gemini_provider)
+    assert seen[2].content == seen[0].content
+
+
+def test_gemini_reuses_encoded_frames_only_within_a_retry(mock, monkeypatch, gemini_provider):
+    encoded = []
+    encode = Frame.b64
+
+    def count(frame):
+        encoded.append(frame)
+        return encode(frame)
+
+    def handler(request):
+        if "thinkingConfig" in json.loads(request.content)["generationConfig"]:
+            return httpx.Response(400, json={"error": {"message": "Request contains an invalid argument."}})
+        return gemini_reply(" ", "ready")
+
+    monkeypatch.setattr(Frame, "b64", count)
+    seen = mock(handler)
+    assert collect(gemini_provider)
+    assert len(seen) == 2
+    assert encoded == [FRAME]
+    initial, retry = (json.loads(request.content) for request in seen)
+    del initial["generationConfig"]["thinkingConfig"]
+    assert retry == initial
+
+    assert collect(gemini_provider)
+    assert len(seen) == 3
+    assert seen[2].content == seen[1].content
+    assert encoded == [FRAME, FRAME]
 
 
 def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
@@ -287,5 +427,14 @@ def test_anthropic_rejects_stream_without_message_stop(mock, monkeypatch):
     )
     provider = get_provider("anthropic:test-model", cfg_with(monkeypatch, ANTHROPIC_API_KEY="fake-test-key"))
     with pytest.raises(ProviderError, match="ended before message_stop"):
+        collect(provider, images=())
+    assert provider.timing.done_at is None
+
+
+@pytest.mark.parametrize("delta", [None, {"type": "text_delta", "text": ["not text"]}])
+def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypatch, delta):
+    mock(lambda _: sse([{"type": "content_block_delta", "delta": delta}, {"type": "message_stop"}]))
+    provider = get_provider("anthropic:test-model", cfg_with(monkeypatch, ANTHROPIC_API_KEY="fake-test-key"))
+    with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None

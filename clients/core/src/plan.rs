@@ -88,6 +88,10 @@ impl fmt::Display for PlannedEvent {
 pub struct Held {
     keys: Vec<String>,
     buttons: Vec<Button>,
+    /// Where the last posted move went, and where the first held button went
+    /// down (global points): a stop lets go there.
+    pointer: Option<(f64, f64)>,
+    pressed_at: Option<(f64, f64)>,
 }
 
 /// `hold mouse right` parses to the key `mouse_right`: that button.
@@ -114,8 +118,19 @@ impl Held {
         match e {
             PlannedEvent::KeyDown { key } if !self.keys.contains(key) => self.keys.push(key.clone()),
             PlannedEvent::KeyUp { key } => self.keys.retain(|k| k != key),
-            PlannedEvent::MouseDown { button } if !self.buttons.contains(button) => self.buttons.push(*button),
-            PlannedEvent::MouseUp { button } => self.buttons.retain(|b| b != button),
+            PlannedEvent::MouseMove { x, y } => self.pointer = Some((*x, *y)),
+            PlannedEvent::MouseDown { button } if !self.buttons.contains(button) => {
+                if self.buttons.is_empty() {
+                    self.pressed_at = self.pointer;
+                }
+                self.buttons.push(*button)
+            }
+            PlannedEvent::MouseUp { button } => {
+                self.buttons.retain(|b| b != button);
+                if self.buttons.is_empty() {
+                    self.pressed_at = None;
+                }
+            }
             _ => {}
         }
     }
@@ -143,9 +158,22 @@ impl Held {
             .chain(self.keys.iter().rev().map(|k| PlannedEvent::KeyUp { key: k.clone() }))
             .collect()
     }
+    /// What a stop (Esc twice, takeover, a failed post, exit) lets go with:
+    /// a held button first moves back to where it went down, since a button
+    /// fires where it is released, then everything goes up as in
+    /// `release_events`. A `release all` line uses `release_events`: it ends
+    /// a drag where the pointer is.
+    pub fn let_go_events(&self) -> Vec<PlannedEvent> {
+        let back = match self.pressed_at {
+            Some((x, y)) if !self.buttons.is_empty() => Some(PlannedEvent::MouseMove { x, y }),
+            _ => None,
+        };
+        back.into_iter().chain(self.release_events()).collect()
+    }
     pub fn clear(&mut self) {
         self.keys.clear();
         self.buttons.clear();
+        self.pressed_at = None;
     }
 }
 
@@ -206,6 +234,28 @@ mod tests {
         assert_eq!(MAP.to_global(1279, 799).unwrap(), (739.75, 449.75));
         assert!(MAP.to_global(1280, 0).is_err());
         assert!(MAP.to_global(-1, 0).is_err());
+    }
+
+    #[test]
+    fn a_stop_lets_go_where_the_button_went_down() {
+        let mut h = Held::default();
+        for line in ["move 10 72", "hold mouse", "move 70 74"] {
+            for e in plan(&parse(line).unwrap(), &MAP).unwrap() {
+                h.apply(&e);
+            }
+        }
+        let back = MAP.to_global(10, 72).unwrap();
+        assert_eq!(
+            h.let_go_events(),
+            [
+                PlannedEvent::MouseMove { x: back.0, y: back.1 },
+                PlannedEvent::MouseUp { button: Button::Left }
+            ]
+        );
+        // A `release all` line ends the drag where the pointer is.
+        assert_eq!(h.release_events(), [PlannedEvent::MouseUp { button: Button::Left }]);
+        h.apply(&PlannedEvent::MouseUp { button: Button::Left });
+        assert!(h.let_go_events().is_empty());
     }
 
     #[test]

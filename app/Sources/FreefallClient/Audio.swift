@@ -10,6 +10,13 @@ public final class PCMConverter {
 
     public init?(from input: AVAudioFormat) {
         guard let c = AVAudioConverter(from: input, to: Self.outputFormat) else { return nil }
+        // A discrete microphone layout has no speaker positions for a mono
+        // downmix. Core Audio may return full buffers of zeros in that case.
+        // Take the first input channel, leaving standard layouts unchanged.
+        if input.channelCount > 1,
+           input.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | input.channelCount) {
+            c.channelMap = [0]
+        }
         converter = c
     }
 
@@ -154,7 +161,14 @@ public final class MicStreamer {
         let fmt = input.outputFormat(forBus: 0)
         converter = PCMConverter(from: fmt)
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            // Left in place, this tap makes the next start install a second
+            // one on bus 0, and AVAudioEngine raises an uncaught exception.
+            input.removeTap(onBus: 0)
+            throw error
+        }
         running = true
     }
 

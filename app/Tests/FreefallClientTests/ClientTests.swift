@@ -14,9 +14,23 @@ import Testing
     @Test func sessionsCaptureAndTapByDefaultAndBlankFramesHoldNoPixels() throws {
         let cfg = SessionConfig()
         #expect(cfg.captureEnabled && cfg.inputTap && !cfg.blankFrames && cfg.flyToTargets)
+        #expect(!cfg.speakLive && cfg.speech == nil)  // spoken replies are opt-in
+        #expect(!ClientSession(config: cfg).speakLive)
         let jpeg = try #require(ClientSession.grayJPEG(width: 64, height: 40))
         #expect(jpeg.prefix(2) == Data([0xFF, 0xD8]))
         #expect(ClientSession.grayJPEG(width: 0, height: 40) == nil)
+    }
+
+    @Test func frameMetaSaysWhenThePixelsWereCapturedNeverAfterTs() throws {
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 64, heightPt: 40, scale: 1)
+        func meta(_ captured: Double?) throws -> [String: Any] {
+            let f = CapturedFrame(jpeg: Data(), seq: 3, ts: 2.0, width: 64, height: 40, display: display, changedRect: [],
+                                  captured: captured)
+            return try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(f.meta)) as? [String: Any])
+        }
+        #expect(try meta(1.75)["captured"] as? Double == 1.75)
+        #expect(try meta(2.5)["captured"] as? Double == 2.0)  // clamped to ts
+        #expect(try meta(nil)["captured"] == nil)  // older brains see the same meta as before
     }
 
     // MARK: Executor, dry-run
@@ -77,6 +91,36 @@ import Testing
         let typed = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axInsert: { nil },
                                       clickCenter: { Issue.record("no click needed"); return ExecOutcome(ok: true, via: "x") })
         #expect(typed.ok && poster.log.contains { $0.0.kind == .unicode && $0.0.text == "Jev" })
+    }
+
+    @Test func fastPathLineNeverFallsBackToAClickAtTheCentre() {
+        // `ax_only` (the brain's fast safety path): a field that refuses AX
+        // focus is refused, with nothing clicked or typed, in every mode.
+        for mode in [InputMode.background, .drive] {
+            let poster = RecordingPoster()
+            let e = Executor(mode: mode, targetApp: "FixtureApp", poster: poster)
+            e.frontmostPID = { 42 }
+            let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axOnly: true, axInsert: { nil },
+                                        clickCenter: { Issue.record("no click on a fast line"); return ExecOutcome(ok: true, via: "x") })
+            #expect(!out.ok && out.error == "ax_focus_failed")
+            #expect(poster.log.isEmpty && e.postedCount == 0)
+        }
+        // Drive mode with the target not frontmost would need a click to bring it forward: refused too.
+        let poster = RecordingPoster()
+        let e = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        e.frontmostPID = { 999 }
+        let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axOnly: true, axInsert: { nil },
+                                    clickCenter: { Issue.record("no click on a fast line"); return ExecOutcome(ok: true, via: "x") })
+        #expect(!out.ok && out.error == "ax_focus_failed" && poster.log.isEmpty)
+        // Without the flag (the normal path) the click fallback is unchanged.
+        var clicks = 0
+        let normal = Executor(mode: .background, targetApp: "FixtureApp", poster: RecordingPoster())
+        _ = normal.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axInsert: { nil },
+                                   clickCenter: { clicks += 1; return ExecOutcome(ok: false, error: "stub", via: "none") })
+        #expect(clicks == 1)
+        // The wire field decodes.
+        let wire = try? JSONDecoder().decode(WireCommand.self, from: Data(#"{"cmd_id":"c","line":"press #1","ax_only":true}"#.utf8))
+        #expect(wire?.ax_only == true)
     }
 
     @Test func backgroundTypeIntoElementKeepsItsKeyFallback() {
@@ -361,6 +405,40 @@ import Testing
         #expect(ex.releaseAll().isEmpty)
     }
 
+    @Test func aStopLetsGoWhereTheButtonWentDown() {
+        // Esc twice, a takeover or a closed connection mid-drag: letting go
+        // over whatever the pointer was dragged onto would fire it.
+        let rec = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: rec)
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        #expect(ex.execute(.move(x: 10, y: 72), mapping: m).ok)
+        let down = rec.log.last!.0  // where the pointer was when the button went down
+        #expect(ex.execute(.holdMouse(button: .left), mapping: m).ok)
+        #expect(ex.execute(.move(x: 70, y: 74), mapping: m).ok)
+        #expect(rec.log.last!.0.x != down.x)  // dragged away from it
+        #expect(ex.releaseAll() == ["mouse_left"])
+        let tail = rec.log.suffix(2).map(\.0)
+        #expect(tail.map(\.kind) == [.mouseDrag, .mouseUp])
+        #expect(tail.allSatisfy { $0.x == down.x && $0.y == down.y })
+        #expect(ex.held.isEmpty && ex.pressedAt == nil)
+    }
+
+    @Test func aReleaseLineStillLetsGoWhereThePointerIs() {
+        // `release mouse` and `release all` from the brain end a drag where
+        // it was taken: only a stop goes back.
+        let rec = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: rec)
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        _ = ex.execute(.move(x: 10, y: 72), mapping: m)
+        _ = ex.execute(.holdMouse(button: .left), mapping: m)
+        _ = ex.execute(.move(x: 70, y: 74), mapping: m)
+        #expect(ex.execute(.release(key: "all"), mapping: m).ok)
+        let last = rec.log.last?.0
+        #expect(last?.kind == .mouseUp && last?.x == nil)
+        #expect(ex.held.isEmpty && ex.pressedAt == nil)
+        #expect(ex.releaseAll().isEmpty)
+    }
+
     @Test func pointerCommandWithoutFrameFails() {
         let ex = Executor(mode: .dryRun, poster: RecordingPoster())
         let out = ex.execute(.click(x: 1, y: 1, button: .left, count: 1), mapping: nil)
@@ -414,6 +492,29 @@ import Testing
         tap.handle(UserInputTap.observe(.keyDown, event(.keyDown, key: 53), time: 2.0)!)
         tap.handle(UserInputTap.observe(.keyDown, event(.keyDown, key: 53), time: 2.5)!)
         #expect(seen == [.interrupt, .killAll])
+    }
+
+    func flagsEvent(_ flags: CGEventFlags) -> CGEvent {
+        let ev = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: true)!
+        ev.type = .flagsChanged
+        ev.flags = flags
+        return ev
+    }
+
+    @Test func tapIgnoresRepeatedModifierStateButNotARealPress() {
+        let tap = UserInputTap(clock: SessionClock())
+        tap.agentBusy = { true }
+        var seen: [InputArbiter.Decision] = []
+        tap.onDecision = { d, _ in seen.append(d) }
+        // Karabiner-style sync with nothing held (#371), side and
+        // non-coalesced bits set: not a change.
+        let noise = flagsEvent(CGEventFlags(rawValue: CGEventFlags.maskNonCoalesced.rawValue | 0x2))
+        #expect(UserInputTap.observe(.flagsChanged, noise, time: 1)?.flags == 0)
+        tap.handle(UserInputTap.observe(.flagsChanged, noise, time: 1)!)
+        #expect(seen.isEmpty)
+        // The user presses shift during the run: takes over.
+        tap.handle(UserInputTap.observe(.flagsChanged, flagsEvent(.maskShift), time: 2)!)
+        #expect(seen == [.interrupt])
     }
 
     @Test @MainActor func firstMicrophoneClickRequestsAccessAndUpdatesStatus() async {

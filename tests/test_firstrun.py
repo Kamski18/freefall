@@ -9,7 +9,7 @@ from PIL import Image
 
 import pytest
 
-from ws_test_server import socket_dir, ws_connection
+from ws_test_server import APP_OWNER_TOKEN, socket_dir, ws_connection
 
 from freefall.cli import (
     app_selection,
@@ -97,6 +97,27 @@ def test_serve_falls_back_to_local_decider(monkeypatch):
     assert "OPENROUTER_API_KEY" in serve_notes(cfg)[0]
 
 
+@pytest.mark.parametrize("env", ["OPENAI_API_KEY", "TEST_OPENAI_KEY", None])
+def test_openai_responses_key(monkeypatch, env):
+    _clear_keys(monkeypatch)
+    provider = "openai-responses:test"
+    cfg = Config(provider=provider, decider=f"structured:{provider}")
+    if env == "TEST_OPENAI_KEY":
+        cfg.set_key_env("openai", env)
+    if env:
+        monkeypatch.setenv(env, "synthetic-key")
+
+    report = "\n".join(selected_key_report(cfg, None, None))
+    notes = "\n".join(serve_notes(cfg))
+    assert "synthetic-key" not in report + notes
+    if env:
+        assert cfg.decider == f"structured:{provider}"
+        assert f"${env}" in report and f"uses {env}" in notes
+    else:
+        assert cfg.decider == "local"
+        assert "NOT set" in report and "needs OPENAI_API_KEY" in notes
+
+
 def test_serve_dictates_with_deepseek_only_when_it_is_the_planner(monkeypatch):
     _clear_keys(monkeypatch)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "x")
@@ -155,7 +176,10 @@ def test_doctor_names_the_selected_model_and_its_key(monkeypatch):
     assert "-w" not in keychain_call and "-g" not in keychain_call  # never reads the secret
     assert keychain_call[keychain_call.index("-s") + 1] == "ai.freefall.test"
     lines = selected_key_report(Config(provider="openrouter:x/y"), *app)
-    assert lines[0] == "Selected model: openrouter:x/y. Its key OPENROUTER_API_KEY is NOT set in this terminal."
+    assert lines[0] == (
+        "Selected model: openrouter:x/y. FAIL: its key OPENROUTER_API_KEY is NOT set in this terminal, "
+        "so every request to a brain started here fails."
+    )
     assert "saved in the Keychain" in lines[1] and "only to the brain the app starts" in lines[1]
 
     monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_OR_KEY)
@@ -256,10 +280,17 @@ def test_demo_runs_end_to_end_in_dry_run():
 
 @asynccontextmanager
 async def _session(cfg, mode):
-    hub = Hub(cfg)
+    hub = Hub(cfg, owner_token=APP_OWNER_TOKEN)  # the app that started the brain
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-            await _send(ws, "session.create", mode=mode, modes=["dry-run", "background", "drive"], drive_consent=True)
+            await _send(
+                ws,
+                "session.create",
+                mode=mode,
+                modes=["dry-run", "background", "drive"],
+                drive_consent=True,
+                owner_token=APP_OWNER_TOKEN,
+            )
             await ws.send(_frame())
             async with asyncio.timeout(5):
                 while not hub.sessions:
@@ -333,8 +364,12 @@ def test_cli_live_without_a_terminal_aborts_cleanly(monkeypatch, capsys):
     def no_tty(prompt=""):
         raise EOFError
 
+    def fail_run(*args, **kwargs):
+        raise AssertionError("_run_async should not be reached without a terminal")
+
     monkeypatch.setattr("builtins.input", no_tty)
-    assert main(["run", "--live", "--provider", "openai:gpt-test", "--text", "hi", "--no-tap"]) == 2
+    monkeypatch.setattr("freefall.cli._run_async", fail_run)
+    assert main(["run", "--live", "--provider", "openai:gpt-test", "--text", "hi"]) == 2
     assert "no terminal" in capsys.readouterr().out
 
 

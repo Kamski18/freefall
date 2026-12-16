@@ -21,7 +21,8 @@ pub fn role(name: &str) -> (&'static str, bool) {
     match name {
         "password text" => ("field", true),
         "push button" | "toggle button" | "button" => ("button", false),
-        "text" | "entry" | "editbar" | "terminal" => ("field", false),
+        "text" | "entry" | "editbar" => ("field", false),
+        "terminal" => ("terminal", false), // not a text field for the focus floor: Return runs a command
         "link" => ("link", false),
         "page tab" => ("tab", false),
         "menu item" | "check menu item" | "radio menu item" => ("menuitem", false),
@@ -248,7 +249,7 @@ impl Walk<'_> {
         };
         let (norm, _) = role(&role_name);
         // Password text: no Text call, no children, never listed.
-        let text = if !secure && norm == "field" && info.has("Text") {
+        let text = if !secure && matches!(norm, "field" | "terminal") && info.has("Text") {
             self.src.text(obj, MAX_TEXT)
         } else {
             None
@@ -334,6 +335,14 @@ pub mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_terminal_is_not_a_text_field() {
+        // The brain treats "field" as a text field that keeps focus; Return
+        // in a terminal runs a command, so it gets its own role.
+        assert_eq!(role("terminal"), ("terminal", false));
+        assert_eq!(role("entry"), ("field", false));
+    }
 
     #[test]
     fn protected_text_is_never_listed() {

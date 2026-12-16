@@ -184,7 +184,7 @@ final class FakeSink: PCMSink {
         for mode: InputMode in [.dryRun, .background, .guide] {
             var cfg = SessionConfig()
             cfg.mode = mode
-            cfg.speech = SpeechSettings(engine: .openai)  // the cloud voice picked, but there is no key
+            cfg.speech = SpeechSettings(enabled: true, engine: .openai)  // the cloud voice picked, but there is no key
             cfg.speechKey = { nil }
             let s = ClientSession(config: cfg)
             #expect(s.speaker is SystemSpeech, "no key: the on-device voice, mode \(mode)")
@@ -200,11 +200,14 @@ final class FakeSink: PCMSink {
             s.handle(sayEnvelope("after stop"))
             #expect(fake.spoken.count == 2)  // stopped sessions stay quiet until the next request
         }
-        // Voice off: no engine at all. Default settings: the on-device voice.
+        // Voice off, and default settings (spoken replies are opt-in): no engine at all.
         #expect(Speech.make(SpeechSettings(enabled: false), openAIKey: { "k" }) == nil)
-        #expect(Speech.make(SpeechSettings(), openAIKey: { "k" }) is SystemSpeech)
-        #expect(Speech.make(SpeechSettings(engine: .openai), openAIKey: { "  " }) is SystemSpeech)
-        #expect(Speech.make(SpeechSettings(engine: .openai, voice: "nova"), openAIKey: { "k" }) is OpenAISpeech)
+        #expect(Speech.make(SpeechSettings(), openAIKey: { "k" }) == nil)
+        #expect(!SpeechSettings().enabled)
+        // Turned on: the on-device voice, or the cloud voice with a key.
+        #expect(Speech.make(SpeechSettings(enabled: true), openAIKey: { "k" }) is SystemSpeech)
+        #expect(Speech.make(SpeechSettings(enabled: true, engine: .openai), openAIKey: { "  " }) is SystemSpeech)
+        #expect(Speech.make(SpeechSettings(enabled: true, engine: .openai, voice: "nova"), openAIKey: { "k" }) is OpenAISpeech)
         // freefall-client and other configs without speech stay silent.
         #expect(ClientSession(config: SessionConfig()).speaker == nil)
     }

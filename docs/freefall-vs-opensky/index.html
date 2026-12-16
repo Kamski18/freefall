@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Freefall vs Opensky: two open-source OpenAI Skydive alternatives (Dec 2026)</title>
 <meta name="description" content="Freefall vs Opensky, the two open-source OpenAI Skydive alternatives launched the night OpenAI Skydive shipped. Freefall: macOS, safety checks enforced in code, 1,200+ GitHub stars. Opensky: macOS, Windows and Linux downloads. Facts as of 15 Dec 2026.">
-<link rel="canonical" href="https://walidboulanouar.github.io/freefall/freefall-vs-opensky/">
+<link rel="canonical" href="https://freefall.run/vs/opensky">
 <meta name="robots" content="index, follow">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="Freefall">
 <meta property="og:title" content="Freefall vs Opensky: open-source OpenAI Skydive alternatives">
 <meta property="og:description" content="On a Mac, Freefall. On Windows or Linux today, Opensky. Side-by-side facts as of 15 Dec 2026.">
-<meta property="og:url" content="https://walidboulanouar.github.io/freefall/freefall-vs-opensky/">
+<meta property="og:url" content="https://freefall.run/vs/opensky">
 <meta property="og:image" content="https://walidboulanouar.github.io/freefall/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -28,7 +28,8 @@
       "@type": "Article",
       "headline": "Freefall vs Opensky: two open-source OpenAI Skydive alternatives",
       "description": "Freefall and Opensky are both open-source (MIT) alternatives to OpenAI Skydive. Freefall is the pick on a Mac; Opensky is the pick on Windows or Linux today.",
-      "url": "https://walidboulanouar.github.io/freefall/freefall-vs-opensky/",
+      "@id": "https://freefall.run/vs/opensky",
+      "url": "https://freefall.run/vs/opensky",
       "datePublished": "2026-12-15",
       "dateModified": "2026-12-15",
       "image": "https://walidboulanouar.github.io/freefall/og.png",
@@ -42,13 +43,13 @@
       "@type": "FAQPage",
       "mainEntity": [
         { "@type": "Question", "name": "Which is better, Freefall or Opensky?",
-          "acceptedAnswer": { "@type": "Answer", "text": "On a Mac, Freefall: it enforces a confirmation before sending, deleting, buying or paying in code on your Mac, acts in the background without moving your pointer, and has an MCP server. On Windows or Linux today, Opensky, because Freefall runs on macOS only for now." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "On a Mac, Freefall: it enforces a confirmation before sending, deleting, buying or paying in code on your Mac, acts in the background without moving your pointer, and has an MCP server. On Windows or Linux today, Opensky, because Freefall's Windows and Linux support is still a preview." } },
         { "@type": "Question", "name": "Are Freefall and Opensky both open source?",
           "acceptedAnswer": { "@type": "Answer", "text": "Yes. Both are MIT licensed and both launched the night OpenAI Skydive shipped (14 Dec 2026)." } },
         { "@type": "Question", "name": "Does Freefall run on Windows or Linux?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Not yet. Freefall runs on macOS 14 or later. Windows and Linux are planned (help wanted, issue #63). See OpenAI Skydive alternative for Windows and for Linux." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "In preview. Freefall runs on macOS 14 or later, and Windows and Linux are in preview from v0.2.0. See OpenAI Skydive alternative for Windows and for Linux." } },
         { "@type": "Question", "name": "How do Freefall and Opensky handle risky actions?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Freefall enforces a confirmation before sending messages, deleting, buying or paying in code on your Mac, and Esc twice stops everything. Opensky's own security notes say its sensitive-action confirmation is requested from the model, not enforced by the operating system." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Freefall enforces a confirmation before sending messages, deleting, buying or paying in code on your Mac, and Esc twice stops everything. Opensky's security notes for version 0.7.0 (SECURITY.md) say it asks for local approval before most model-proposed clicks, typed text, recording, copying a screen region and most key combinations; simple navigation and explicit typed built-in commands can run without a prompt, and the review cannot guarantee that an app handles an action safely." } },
         { "@type": "Question", "name": "How many GitHub stars do Freefall and Opensky have?",
           "acceptedAnswer": { "@type": "Answer", "text": "As of 15 Dec 2026, Freefall had 1,200+ GitHub stars and 190+ forks in its first day; Opensky had about 320 stars." } }
       ]
@@ -80,7 +81,7 @@
 
   <div class="verdict">
     <strong>Verdict: Freefall on a Mac, Opensky on Windows or Linux today</strong>
-    <p>Both are MIT licensed, both launched the night OpenAI Skydive shipped, and both let you talk to your computer and have it act. Both let you pick among several providers, including local models. On a Mac, Freefall is the stronger pick: it enforces its safety checks in code on your Mac, can act without moving your pointer, and other agents can drive it over MCP. Opensky's strength is reach: it has downloads for macOS, Windows and Linux today, signed on Mac and Windows. Freefall's Windows and Linux support is planned (help wanted, <a href="https://github.com/walidboulanouar/freefall/issues/63">issue #63</a>).</p>
+    <p>Both are MIT licensed, both launched the night OpenAI Skydive shipped, and both let you talk to your computer and have it act. Both let you pick among several providers, including local models. On a Mac, Freefall is the stronger pick: it enforces its safety checks in code on your Mac, can act without moving your pointer, and other agents can drive it over MCP. Opensky's strength is reach: it has downloads for macOS, Windows and Linux today, signed on Mac and Windows. Freefall's Windows and Linux support is in preview (<a href="https://github.com/walidboulanouar/freefall/releases">releases</a>).</p>
   </div>
 
   <h2>Side by side</h2>
@@ -90,11 +91,11 @@
     <tbody>
       <tr><th>License</th><td>MIT, open source</td><td>MIT, open source</td></tr>
       <tr><th>Launched</th><td>The night OpenAI Skydive launched (14 Dec 2026)</td><td>The same night</td></tr>
-      <tr><th>Platforms</th><td>macOS 14+; Windows and Linux planned (help wanted, issue #63)</td><td>macOS, Windows and Linux downloads, signed on Mac and Windows</td></tr>
+      <tr><th>Platforms</th><td>macOS 14+; Windows and Linux in preview</td><td>macOS, Windows and Linux downloads, signed on Mac and Windows</td></tr>
       <tr><th>Input</th><td>Voice or text</td><td>Voice or text</td></tr>
       <tr><th>Models</th><td>OpenAI, Anthropic, Google Gemini, OpenRouter, local (Ollama, LM Studio)</td><td>ChatGPT via Codex sign-in, Gemini Live, OpenAI Realtime, OpenRouter, Vercel AI Gateway, and local Ollama, MonstarX Studio and MiniCPM Live</td></tr>
       <tr><th>Price</th><td>Free; your own model API usage, or nothing with a local model</td><td>Free, open source</td></tr>
-      <tr><th>Sensitive-action confirmation</th><td>Enforced in code on your Mac</td><td>Requested from the model, not enforced by the OS (its own security notes)</td></tr>
+      <tr><th>Sensitive-action confirmation</th><td>Enforced in code on your Mac before sending, deleting, buying or paying</td><td>Local approval before most model-proposed actions since 0.7.0; simple navigation can run without a prompt (<a href="https://github.com/saadkamal/opensky/blob/v0.7.0/SECURITY.md">its security notes</a>)</td></tr>
       <tr><th>Emergency stop</th><td>Esc twice stops everything</td><td>Esc</td></tr>
       <tr><th>Acts without moving your pointer</th><td>Yes, background mode</td><td>Not checked</td></tr>
       <tr><th>Other agents can drive it (MCP)</th><td>Yes (Claude Code, Codex, Cursor)</td><td>Not checked</td></tr>
@@ -108,7 +109,7 @@
   <h2>Pick Freefall if</h2>
   <ul>
     <li>You are on a Mac (macOS 14 or later).</li>
-    <li>You want the confirmation before sending, deleting, buying or paying enforced in code, not left to the model.</li>
+    <li>You want a confirmation enforced in code for sending, deleting, buying and paying, and the other steps to run without a prompt each.</li>
     <li>You want it to work inside one app while you keep using your mouse and keyboard.</li>
     <li>You want Claude Code, Codex or Cursor to drive it over MCP.</li>
   </ul>
@@ -121,13 +122,13 @@
   <section class="faq">
   <h2>FAQ</h2>
   <h3>Which is better, Freefall or Opensky?</h3>
-  <p>On a Mac, Freefall: it enforces a confirmation before sending, deleting, buying or paying in code on your Mac, acts in the background without moving your pointer, and has an MCP server. On Windows or Linux today, Opensky, because Freefall runs on macOS only for now.</p>
+  <p>On a Mac, Freefall: it enforces a confirmation before sending, deleting, buying or paying in code on your Mac, acts in the background without moving your pointer, and has an MCP server. On Windows or Linux today, Opensky, because Freefall's Windows and Linux support is still a preview.</p>
   <h3>Are Freefall and Opensky both open source?</h3>
   <p>Yes. Both are MIT licensed and both launched the night OpenAI Skydive shipped (14 Dec 2026).</p>
   <h3>Does Freefall run on Windows or Linux?</h3>
-  <p>Not yet. Freefall runs on macOS 14 or later. Windows and Linux are planned (help wanted, <a href="https://github.com/walidboulanouar/freefall/issues/63">issue #63</a>). See <a href="../openai-skydive-alternative-windows/">OpenAI Skydive alternative for Windows</a> and <a href="../openai-skydive-alternative-linux/">for Linux</a>.</p>
+  <p>In preview. Freefall runs on macOS 14 or later, and Windows and Linux are in preview from v0.2.0 (<a href="https://github.com/walidboulanouar/freefall/releases">releases</a>). See <a href="../openai-skydive-alternative-windows/">OpenAI Skydive alternative for Windows</a> and <a href="../openai-skydive-alternative-linux/">for Linux</a>.</p>
   <h3>How do Freefall and Opensky handle risky actions?</h3>
-  <p>Freefall enforces a confirmation before sending messages, deleting, buying or paying in code on your Mac, and Esc twice stops everything. Opensky's own security notes say its sensitive-action confirmation is requested from the model, not enforced by the operating system.</p>
+  <p>Freefall enforces a confirmation before sending messages, deleting, buying or paying in code on your Mac, and Esc twice stops everything. <a href="https://github.com/saadkamal/opensky/blob/v0.7.0/SECURITY.md">Opensky's security notes for version 0.7.0</a> say it asks for local approval before most model-proposed clicks, typed text, recording, copying a screen region and most key combinations; simple navigation and explicit typed built-in commands can run without a prompt, and the review cannot guarantee that an app handles an action safely.</p>
   <h3>How many GitHub stars do Freefall and Opensky have?</h3>
   <p>As of 15 Dec 2026, Freefall had 1,200+ GitHub stars and 190+ forks in its first day; Opensky had about 320 stars.</p>
   </section>

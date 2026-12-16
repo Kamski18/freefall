@@ -147,11 +147,13 @@ public final class BuddyModel: ObservableObject {
             // Never drop a pending confirmation silently: the brain is blocked
             // on the reply. Leaving the waiting state answers no.
             confirm = nil
+            cancelPreview()  // the previewed line will not run
             onConfirm?(c.id, false)
         }
     }
 
-    public func showError(_ text: String) { set(state: .error, text: String(text.prefix(40))) }
+    /// A few plain words on the pill: 40 characters at most, never cut mid-word.
+    public func showError(_ text: String) { set(state: .error, text: CompanionNotice.fit(text)) }
 
     public func say(_ text: String) { bubble = Bubble(text: text, style: .say, start: Self.now) }
     public func transcript(_ text: String) { bubble = Bubble(text: text, style: .transcript, start: Self.now) }
@@ -165,6 +167,7 @@ public final class BuddyModel: ObservableObject {
     public func answerConfirm(_ approved: Bool) {
         guard let c = confirm else { return }
         confirm = nil
+        if !approved { cancelPreview() }  // declined or timed out: the previewed line will not run
         onConfirm?(c.id, approved)
         set(state: approved ? .working : .idle)
     }
@@ -202,10 +205,49 @@ public final class BuddyModel: ObservableObject {
         holdUntil = Self.now + hold + (flight?.duration ?? 0)
     }
 
+    /// The current flight (or where it parked) is a gate preview: nothing was
+    /// clicked, so it lands with no ripple and `cancelPreview` takes it back.
+    public private(set) var previewing = false
+    /// Whether the current flight ends with a click ripple.
+    var flightRipples = true
+
+    /// The gate is deciding a line that acts at `target`: fly there now, as
+    /// feedback only. No ripple on landing; the line itself, if it comes,
+    /// flies again with the normal `fly(to:)`.
+    public func preview(to target: CGPoint) {
+        fly(to: target)
+        flightRipples = false
+        previewing = true
+    }
+
+    /// The previewed line will not run (blocked, declined, timed out, stopped,
+    /// or dropped by the brain): end the flight and go back to the pointer,
+    /// instead of staying parked on a target nothing acts on. No ripple.
+    public func cancelPreview(pointer: CGPoint = Displays.pointer) {
+        guard previewing else { return }
+        previewing = false
+        holdUntil = nil
+        let home = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
+        var p = pose
+        p.trail = []
+        p.tilt = 0
+        p.scale = 1
+        if Theme.Motion.reduce {
+            p.tip = home
+            flight = nil
+        } else {
+            flight = Flight.plan(from: p.tip, to: home, at: Self.now)
+        }
+        pose = p
+        flightRipples = false
+    }
+
     /// Fly the tip to a global point; `then` runs 50 ms after landing (the click).
     public func fly(to target: CGPoint, then: (() -> Void)? = nil) {
         let t = Self.now
         holdUntil = nil
+        previewing = false
+        flightRipples = true
         if Theme.Motion.reduce {
             pose.tip = target
             flight = nil
@@ -272,7 +314,7 @@ public final class BuddyModel: ObservableObject {
                 p.trail = []
                 p.tilt = 0
                 p.scale = 1
-                clickRipple(at: f.end)
+                if flightRipples { clickRipple(at: f.end) }
             }
         } else if followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
             // Critically-damped-ish spring toward pointer + rest offset.

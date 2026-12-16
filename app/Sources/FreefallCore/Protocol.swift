@@ -20,6 +20,7 @@ public enum EventType {
     public static let axElements = "ax.elements"
     /// The user's local memory as short planner context ("" = none).
     public static let memorySet = "memory.set"
+    public static let routinesSet = "routines.set"
     /// Type an answer into the focused field (safety gate and mode apply).
     public static let answerInsert = "answer.insert"
     /// The user cleared, dismissed or paused drawings, or one moved (docs/draw.md).
@@ -149,9 +150,76 @@ public enum LiveProviders {
     }
 }
 
+/// A speech model the brain can run on this Mac (src/freefall/audio/local_speech.py).
+public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
+    public let id: String  // the brain's --stt spec
+    public let name: String
+    public let size: String
+    public let note: String
+
+    public static let all: [LocalSpeechModel] = [
+        .init(id: "parakeet:v3", name: "Parakeet v3", size: "670 MB",
+              note: "Recommended. Accurate and quick, 25 European languages."),
+        .init(id: "canary:180m-flash", name: "Canary 180M Flash", size: "580 MB",
+              note: "Fastest, but misses more words. English, French, German or Spanish. Uses your Mac's language by default."),
+        .init(id: "whisper:small", name: "Whisper Small", size: "250 MB",
+              note: "Smallest, 99 languages. About 2 s a sentence on an Intel Mac; weak on single words."),
+        .init(id: "whisper:turbo", name: "Whisper Turbo", size: "1.1 GB",
+              note: "Accurate, 99 languages. Slow without a recent Mac: about 10 s a sentence on Intel. Uses up to 4 GB of memory."),
+    ]
+
+    /// The saved choice, or nil (cloud) when it names no model here.
+    public static func named(_ id: String?) -> LocalSpeechModel? { all.first { $0.id == id } }
+
+    /// `speech-model status` lines: "<spec> ready" or "<spec> missing".
+    public static func status(line: String) -> (id: String, state: SpeechModelState)? {
+        let parts = line.split(separator: " ").map(String.init)
+        guard parts.count == 2, named(parts[0]) != nil, let s = SpeechModelState(line: parts[1]) else { return nil }
+        return (parts[0], s)
+    }
+}
+
+/// One line of `freefall speech-model install` output.
+public enum SpeechModelState: Equatable, Sendable {
+    case checking, unavailable, missing, ready
+    case downloading(Double)
+    case failed(String)
+
+    public init?(line: String) {
+        let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+        switch parts.first {
+        case "unavailable": self = .unavailable
+        case "missing": self = .missing
+        case "ready": self = .ready
+        case "progress":
+            guard parts.count == 2, let p = Double(parts[1]) else { return nil }
+            self = .downloading(min(1, max(0, p)))
+        case "error": self = .failed(parts.count == 2 ? parts[1] : "The speech model could not be installed.")
+        default: return nil
+        }
+    }
+
+    /// Why `freefall speech-model remove` failed, or nil when it removed the
+    /// model (exit status 0). The tool prints `error <reason>` and exits 1
+    /// when files stay behind; without such a line the reason is a general one.
+    public static func removalError(succeeded: Bool, output: [String]) -> String? {
+        if succeeded { return nil }
+        for line in output.reversed() where line.hasPrefix("error ") {
+            if case .failed(let why)? = SpeechModelState(line: line), !why.isEmpty { return why }
+        }
+        return "The speech model could not be removed."
+    }
+}
+
 public struct LiveStart: Codable, Equatable, Sendable {
     public var provider: String?
-    public init(provider: String? = nil) { self.provider = provider }
+    /// Play the live model's voice. Spoken replies are opt-in: the brain sends
+    /// no voice unless this is true.
+    public var speak: Bool?
+    public init(provider: String? = nil, speak: Bool? = nil) {
+        self.provider = provider
+        self.speak = speak
+    }
 }
 
 public struct LiveState: Codable, Equatable, Sendable {
@@ -194,10 +262,23 @@ public struct AXElementInfo: Codable, Equatable, Sendable {
     public var n: Int?
     /// false when the element is disabled (`ax.elements` only; omitted when enabled).
     public var enabled: Bool?
+    /// AX help text (tooltip): the name of many icon buttons.
+    public var help: String?
+    /// For an element with no name: its nearest named ancestor (not a window).
+    public var ancestor: String?
+    /// The title and text of the sheet, dialog or alert it sits in.
+    public var dialog: String?
+    /// The open menu, popover, sheet or dialog it sits in (`ElementContext.layer`), on top of the app.
+    public var layer: String?
     public init(role: String, title: String? = nil, label: String? = nil, placeholder: String? = nil, id: String? = nil, value: String? = nil,
-                x: Int, y: Int, w: Int, h: Int, n: Int? = nil, enabled: Bool? = nil) {
+                x: Int, y: Int, w: Int, h: Int, n: Int? = nil, enabled: Bool? = nil,
+                help: String? = nil, ancestor: String? = nil, dialog: String? = nil, layer: String? = nil) {
         self.n = n
+        self.layer = layer
         self.enabled = enabled
+        self.help = help
+        self.ancestor = ancestor
+        self.dialog = dialog
         self.role = role
         self.title = title
         self.label = label
@@ -292,6 +373,7 @@ public struct InputNack: Codable, Equatable, Sendable {
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
     public var replay: Bool?
+    public var routine_only: Bool? = nil
     public init(text: String, replay: Bool? = nil) {
         self.text = text
         self.replay = replay
@@ -327,16 +409,27 @@ public struct ClientState: Codable, Equatable, Sendable {
         public var y: Double
         public init(x: Double, y: Double) { self.x = x; self.y = y }
     }
-    public struct Focus: Codable, Equatable, Sendable { public var role: String; public var title: String }
+    /// The element with keyboard focus in the target app (the frontmost app
+    /// without a target): what Space or Return would press. `context` is the
+    /// title and text of the dialog around it. Never a field's value.
+    public struct Focus: Codable, Equatable, Sendable {
+        public var role: String
+        public var title: String
+        public var context: String?
+        /// cmd_id of the last command the client had run when it read this focus.
+        public var after_cmd: String?
+    }
     public var held: [String]
     public var frontmost_app: String?
     public var pointer: Point
     public var ax_focus: Focus?
-    public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil) {
+    public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
+                focusContext: String? = nil, focusAfterCmd: String? = nil) {
         self.held = held
         self.frontmost_app = frontmostApp
         self.pointer = Point(x: pointerX, y: pointerY)
-        self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title) }
+        let context = focusContext.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd) }
     }
 }
 
@@ -353,8 +446,12 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     /// Target-app capture: the number of the app's windows in the frame. A
     /// change (a dialog or sheet opened) always matters, however small.
     public var windows: Int?
+    /// When the pixels were captured (session clock, never after the frame's
+    /// ts). The brain counts a frame captured after a command's `at` as
+    /// showing it, even when the frame arrives before the acknowledgement.
+    public var captured: Double?
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
-                windows: Int? = nil) {
+                windows: Int? = nil, captured: Double? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -363,12 +460,14 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.changed_rect = changedRect
         self.region = region
         self.windows = windows
+        self.captured = captured
     }
 }
 
 // MARK: - Typed payloads (brain -> client)
 
 public struct SessionCreated: Codable, Equatable, Sendable {
+    public var routines: Bool? = nil
     public var session: String
     public var brain: String?
     public var provider: String?
@@ -430,12 +529,18 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// Newest frame seq the model had seen when it wrote this line.
     public var frame_seq: UInt32?
     public var element: ElementRef?
-    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil) {
+    /// The line took the brain's fast safety path: act through AX only, and
+    /// refuse with `ax_focus_failed` rather than click or type at the
+    /// element's centre when AX focus fails.
+    public var ax_only: Bool?
+    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
+                axOnly: Bool? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
         self.mode = mode
         self.element = element
+        self.ax_only = axOnly
     }
 }
 
@@ -455,6 +560,13 @@ public struct SafetyEvent: Codable, Equatable, Sendable {
     public var risk: Double?
     public var outcome: String?
     public var reason: String?
+    /// `computer.safety.started` for a line that acts at a point: where, in
+    /// pixels of frame `frame_seq`. Feedback only (the overlay flies there).
+    public var target: WireCommand.Target?
+    public var frame_seq: UInt32?
+    /// A second `computer.safety.finished` for a line that showed a target
+    /// but was not sent after all (stale target, repeat guard, declined).
+    public var withdrawn: Bool?
 }
 
 public struct ConfirmRequest: Codable, Equatable, Sendable {
@@ -485,7 +597,31 @@ public struct InkDraw: Codable, Equatable, Sendable {
 
 public struct SayEvent: Codable, Equatable, Sendable { public var text: String }
 
+public struct RoutineStep: Codable, Equatable, Sendable {
+    public var action: String
+    public var role: String?
+    public var label: String?
+    public var word: Int?
+}
+
+public struct RoutinePlan: Codable, Equatable, Sendable {
+    public var request: String
+    public var target: String
+    public var steps: [RoutineStep]
+}
+
+public struct NamedRoutine: Codable, Equatable, Sendable {
+    public var name: String
+    public var plan: RoutinePlan
+
+    public init(name: String, plan: RoutinePlan) {
+        self.name = name
+        self.plan = plan
+    }
+}
+
 public struct TaskUpdated: Codable, Equatable, Sendable {
+    public var routine: RoutinePlan? = nil
     public var task_id: String
     public var state: String
     public var title: String
@@ -521,6 +657,7 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
             notes = nil
         }
         origin = try? c.decode(String.self, forKey: .origin)
+        routine = try? c.decode(RoutinePlan.self, forKey: .routine)
     }
 }
 
@@ -538,6 +675,11 @@ public struct ClockReport: Codable, Equatable, Sendable {
 public struct ErrorEvent: Codable, Equatable, Sendable {
     public var code: String
     public var message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
 }
 
 public enum Freefall {

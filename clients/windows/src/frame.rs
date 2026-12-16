@@ -15,6 +15,13 @@ pub struct Bgra {
 /// frames over 16 MP, and models see less detail than this anyway).
 pub const MAX_WIDTH: u32 = 1920;
 
+/// Whether a captured frame's content size has pixels to read. Windows
+/// Graphics Capture sends 0x0 (or negative) sizes while a window is
+/// minimized or being resized; such a frame is skipped.
+pub fn has_pixels(width: i32, height: i32) -> bool {
+    width > 0 && height > 0
+}
+
 impl Bgra {
     pub fn black(width: u32, height: u32) -> Bgra {
         let mut data = vec![0u8; width as usize * height as usize * 4];
@@ -88,18 +95,35 @@ pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
         let Some([x, y, kw, kh]) = clamp_rect(local, w, h) else {
             continue;
         };
-        for oy in y..y + kh {
-            for ox in x..x + kw {
-                // Global pixel -> position inside the window capture.
-                let gx = region[0] + ox as f64 - l.origin[0];
-                let gy = region[1] + oy as f64 - l.origin[1];
-                if gx < 0.0 || gy < 0.0 || gx >= l.image.width as f64 || gy >= l.image.height as f64 {
-                    continue; // outside what the window capture holds: stays black
-                }
-                let src = l.image.px(gx as u32, gy as u32);
-                let i = (oy as usize * w as usize + ox as usize) * 4;
-                out.data[i..i + 3].copy_from_slice(&src[..3]);
+        // Find contiguous source columns, then reuse each span across rows.
+        let src_x = |ox: u32| region[0] + ox as f64 - l.origin[0];
+        let mut ox = x;
+        while ox < x + kw {
+            let gx = src_x(ox);
+            if !(0.0..l.image.width as f64).contains(&gx) {
+                ox += 1;
+                continue;
             }
+            let sx = gx as u32;
+            // Usually one run. With fractional origins the global-to-window
+            // calculation can repeat or skip a column at a rounding boundary.
+            let limit = (x + kw - ox).min(l.image.width - sx);
+            let len = (1..limit).find(|&i| src_x(ox + i) as u32 != sx + i).unwrap_or(limit);
+            let bytes = len as usize * 4;
+            for oy in y..y + kh {
+                let gy = region[1] + oy as f64 - l.origin[1];
+                if !(0.0..l.image.height as f64).contains(&gy) {
+                    continue;
+                }
+                let s = (gy as usize * l.image.width as usize + sx as usize) * 4;
+                let d = (oy as usize * w as usize + ox as usize) * 4;
+                let src = &l.image.data[s..s + bytes];
+                let dst = &mut out.data[d..d + bytes];
+                for (to, from) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    to[..3].copy_from_slice(&from[..3]); // keep the frame opaque
+                }
+            }
+            ox += len;
         }
     }
     out
@@ -160,6 +184,14 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_capture_frames_have_no_pixels() {
+        assert!(!has_pixels(0, 720));
+        assert!(!has_pixels(1280, 0));
+        assert!(!has_pixels(-1, -1));
+        assert!(has_pixels(1280, 720));
+    }
 
     fn solid(w: u32, h: u32, bgr: [u8; 3]) -> Bgra {
         let mut b = Bgra::black(w, h);
@@ -226,6 +258,135 @@ mod tests {
         );
         assert_eq!(&out.data[..3], &[9, 9, 9]);
         assert_eq!(&out.data[4..7], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn composite_keeps_lower_pixels_outside_the_upper_capture() {
+        let region = [-3.0, -1.0, 5.0, 3.0];
+        let lower = solid(5, 3, [9, 7, 8]);
+        let mut upper = solid(3, 2, [0, 7, 8]);
+        for (i, pixel) in upper.data.chunks_exact_mut(4).enumerate() {
+            pixel[0] = i as u8 + 1;
+            pixel[3] = 0;
+        }
+        // The upper window's keep rect is larger than its captured pixels.
+        let layers = [
+            Layer {
+                image: &lower,
+                origin: [-3.0, -1.0],
+                keep: region,
+            },
+            Layer {
+                image: &upper,
+                origin: [-2.0, -1.0],
+                keep: region,
+            },
+        ];
+        let out = composite(region, &layers);
+        let expected = [9, 1, 2, 3, 9, 9, 4, 5, 6, 9, 9, 9, 9, 9, 9];
+        let pixels: Vec<_> = expected.into_iter().flat_map(|blue| [blue, 7, 8, 255]).collect();
+        assert_eq!(out.data, pixels);
+    }
+
+    #[test]
+    fn composite_keeps_the_pixel_mapping_at_fractional_origins() {
+        let mut image = solid(7, 1, [0, 0, 0]);
+        for (i, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+            pixel[0] = i as u8 + 1;
+        }
+        let layer = Layer {
+            image: &image,
+            origin: [0.1, 0.0],
+            keep: [1.1, 0.0, 5.0, 1.0],
+        };
+        // At x=4, (0.1 + 4) - 0.1 rounds just below 4, repeating column 3.
+        let out = composite([0.1, 0.0, 7.0, 1.0], &[layer]);
+        let blue: Vec<_> = out.data.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(blue, [0, 2, 3, 4, 4, 6, 0]);
+    }
+
+    /// The per-pixel compositor `composite` replaced: one window lookup per
+    /// pixel. The column runs must give the same bytes.
+    fn composite_per_pixel(region: [f64; 4], layers: &[Layer]) -> Bgra {
+        let w = region[2].round().max(1.0) as u32;
+        let h = region[3].round().max(1.0) as u32;
+        let mut out = Bgra::black(w, h);
+        for l in layers {
+            let local = [l.keep[0] - region[0], l.keep[1] - region[1], l.keep[2], l.keep[3]];
+            let Some([x, y, kw, kh]) = clamp_rect(local, w, h) else {
+                continue;
+            };
+            for oy in y..y + kh {
+                for ox in x..x + kw {
+                    let gx = region[0] + ox as f64 - l.origin[0];
+                    let gy = region[1] + oy as f64 - l.origin[1];
+                    if gx < 0.0 || gy < 0.0 || gx >= l.image.width as f64 || gy >= l.image.height as f64 {
+                        continue;
+                    }
+                    let src = l.image.px(gx as u32, gy as u32);
+                    let i = (oy as usize * w as usize + ox as usize) * 4;
+                    out.data[i..i + 3].copy_from_slice(&src[..3]);
+                }
+            }
+        }
+        out
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A whole number in [-span, span] plus a fraction. Region and
+        /// origins share these fractions, so global-to-window positions land
+        /// just below or above whole columns as often as they do on screen.
+        fn coord(&mut self, span: u64) -> f64 {
+            const FRACTIONS: [f64; 8] = [0.0, 0.0, 0.1, 0.2, 0.25, 0.3, 0.7, 0.9];
+            let whole = (self.next() % (2 * span + 1)) as f64 - span as f64;
+            whole + FRACTIONS[(self.next() % 8) as usize]
+        }
+    }
+
+    #[test]
+    fn composite_matches_the_per_pixel_mapping_on_random_layouts() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2_000 {
+            let region = [
+                r.coord(50),
+                r.coord(50),
+                r.coord(30).abs() + 1.0,
+                r.coord(20).abs() + 1.0,
+            ];
+            let images: Vec<Bgra> = (0..1 + r.next() % 3)
+                .map(|_| {
+                    let (w, h) = (1 + r.next() % 40, 1 + r.next() % 30);
+                    let data = (0..w * h * 4).map(|_| r.next() as u8).collect();
+                    Bgra {
+                        width: w as u32,
+                        height: h as u32,
+                        data,
+                    }
+                })
+                .collect();
+            let layers: Vec<Layer> = images
+                .iter()
+                .map(|image| Layer {
+                    image,
+                    origin: [r.coord(60), r.coord(60)],
+                    keep: [r.coord(60), r.coord(60), r.coord(45).abs(), r.coord(45).abs()],
+                })
+                .collect();
+            assert_eq!(
+                composite(region, &layers).data,
+                composite_per_pixel(region, &layers).data,
+                "region {region:?}"
+            );
+        }
     }
 
     #[test]
