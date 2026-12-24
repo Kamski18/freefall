@@ -98,6 +98,9 @@ impl Accessibility for FakeAccessibility {
     }
 }
 
+/// One pointer glide from `from` to `to` (frame pixels).
+pub type Glide = ((f64, f64), (f64, f64));
+
 /// Records what would be posted and what the agent would hold. `fail_after`
 /// makes the next post stop after that many events, like a SendInput call
 /// that Windows cuts short; the fake then releases, as a real backend must.
@@ -108,6 +111,10 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// PNGs a `copy` line put on the fake clipboard.
+    pub copied: Rc<RefCell<Vec<String>>>,
+    /// Pointer glides a `copy` line ran.
+    pub glided: Rc<RefCell<Vec<Glide>>>,
 }
 
 impl Input for FakeInput {
@@ -150,6 +157,16 @@ impl Input for FakeInput {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
     }
+    fn copy_image(&mut self, png_b64: &str) -> Result<&'static str, String> {
+        self.copied.borrow_mut().push(png_b64.to_string());
+        Ok("clipboard")
+    }
+    fn can_copy(&self) -> bool {
+        true
+    }
+    fn glide(&mut self, from: (f64, f64), to: (f64, f64)) {
+        self.glided.borrow_mut().push((from, to));
+    }
 }
 
 impl FakeInput {
@@ -184,6 +201,8 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub copied: Rc<RefCell<Vec<String>>>,
+    pub glided: Rc<RefCell<Vec<Glide>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -212,6 +231,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        copied: input.copied.clone(),
+        glided: input.glided.clone(),
         alive: probe.alive.clone(),
     };
     (

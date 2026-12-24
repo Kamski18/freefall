@@ -33,6 +33,12 @@ pub trait Capture {
     /// `Ok(None)`: the screen is unchanged since the last frame (push-capture
     /// backends), so the session sends nothing.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String>;
+    /// Full-resolution PNG of `plan`'s region, for `copy X Y W H` (a real
+    /// screenshot, not the downscaled model frame). None when the backend
+    /// has none: the brain's crop of the frame is used then.
+    fn still(&mut self, _display: u32, _plan: &CapturePlan) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +89,22 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+    /// Put the base64 PNG the brain sent with a `copy X Y W H` line on the
+    /// clipboard. Returns the `observed.via` value (`clipboard`). A backend
+    /// without clipboard support leaves this default and does not advertise
+    /// `can_copy`.
+    fn copy_image(&mut self, _png_b64: &str) -> Result<&'static str, String> {
+        Err("bad_command: this client cannot put a picture on the clipboard".into())
+    }
+    /// Whether this backend can put a `copy` picture on the clipboard: the
+    /// session advertises capability `copy` and the brain offers `copy` to
+    /// the planner.
+    fn can_copy(&self) -> bool {
+        false
+    }
+    /// Drive mode `copy X Y W H`: glide the pointer smoothly across the copied
+    /// region, like a selection gesture. Cosmetic only.
+    fn glide(&mut self, _from: (f64, f64), _to: (f64, f64)) {}
 }
 
 /// Every OS seam a client needs, boxed so the session is OS-neutral.

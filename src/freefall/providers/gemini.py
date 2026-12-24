@@ -13,8 +13,9 @@ from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 def default_thinking(model: str) -> dict | None:
     """Lowest-latency thinking setting for a control loop.
 
-    Gemini 2.x Flash takes `thinkingBudget: 0`; Gemini 3.x Flash (except 3.8)
-    uses `thinkingLevel: minimal`; Gemini 4 models and `gemini-3.8-flash`
+    Gemini 2.x Flash takes `thinkingBudget: 0`; `gemini-3.1-flash-lite` also
+    accepts `thinkingBudget: 0`; other Gemini 3.x Flash (except 3.8) uses
+    `thinkingLevel: minimal`; Gemini 4 models and `gemini-3.8-flash`
     reject `minimal` and support `low` as their lowest level. Gemini 2/3 Pro
     models keep defaults.
     """
@@ -28,6 +29,8 @@ def default_thinking(model: str) -> dict | None:
     if "flash" not in model:
         return None
     if major < 3:
+        return {"thinkingBudget": 0}
+    if major == 3 and minor == 1 and "flash-lite" in model:
         return {"thinkingBudget": 0}
     if major == 3 and minor >= 8:
         return {"thinkingLevel": "low"}
@@ -54,6 +57,18 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
     if system:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
     return payload
+
+
+_ERROR_STATUS = {
+    "INVALID_ARGUMENT": 400,
+    "FAILED_PRECONDITION": 400,
+    "PERMISSION_DENIED": 403,
+    "NOT_FOUND": 404,
+    "RESOURCE_EXHAUSTED": 429,
+    "INTERNAL": 500,
+    "UNAVAILABLE": 503,
+    "DEADLINE_EXCEEDED": 504,
+}
 
 
 def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
@@ -104,12 +119,33 @@ class GeminiProvider:
                 ):
                     if "error" in ev:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
-                        status = err.get("status", "unknown")
+                        label = err.get("status", "unknown")
+                        if not isinstance(label, str):
+                            label = "unknown"
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
-                    for cand in ev.get("candidates", []):
-                        for part in cand.get("content", {}).get("parts", []):
+                        code = err.get("code")
+                        status = code if isinstance(code, int) and 100 <= code < 600 else _ERROR_STATUS.get(label)
+                        raise ProviderError(f"Gemini error: {label}" + (f": {detail}" if detail else ""), status=status)
+                    candidates = ev.get("candidates")
+                    if candidates is not None and not isinstance(candidates, list):
+                        raise ProviderError("Gemini sent malformed candidates")
+                    for cand in candidates or []:
+                        if not isinstance(cand, dict):
+                            raise ProviderError("Gemini sent a malformed candidate")
+                        if cand.get("finishReason") == "MAX_TOKENS":
+                            self.timing.truncated = True
+                        content = cand.get("content")
+                        if content is not None and not isinstance(content, dict):
+                            raise ProviderError("Gemini sent malformed content")
+                        parts = (content or {}).get("parts")
+                        if parts is not None and not isinstance(parts, list):
+                            raise ProviderError("Gemini sent malformed parts")
+                        for part in parts or []:
+                            if not isinstance(part, dict):
+                                raise ProviderError("Gemini sent a malformed part")
                             text = part.get("text")
+                            if text is not None and not isinstance(text, str):
+                                raise ProviderError("Gemini sent malformed text")
                             if text and not part.get("thought"):
                                 self.timing.mark_token()
                                 # Any output rules out retrying the first request.
@@ -118,7 +154,7 @@ class GeminiProvider:
                                     yielded = not retried or not text.isspace()
                                 yield text
                     usage = ev.get("usageMetadata")
-                    if usage:
+                    if isinstance(usage, dict):
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
             except ProviderError as exc:

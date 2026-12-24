@@ -19,6 +19,7 @@ means the service detects it.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import ipaddress
@@ -165,7 +166,7 @@ class GeminiTranscription:
     _PROMPT = "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
 
     def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
-        self.model = (model or "gemini-3.5-flash-lite").removeprefix("models/")
+        self.model = (model or "gemini-transcribe-1").removeprefix("models/")
         self.name = f"gemini:{self.model}"
         self._key = api_key
         self.base_url = base_url
@@ -178,7 +179,10 @@ class GeminiTranscription:
             return self._PROMPT
         return f"The speaker uses {language_name(self.language)}. " + self._PROMPT
 
-<<<<<<< HEAD
+    @property
+    def key_missing(self) -> bool:
+        return not self._key
+
     async def _post(self, payload: dict) -> httpx.Response:
         return await client(self.base_url).post(
             f"{self.base_url}/models/{self.model}:generateContent",
@@ -186,17 +190,18 @@ class GeminiTranscription:
             json=payload,
             timeout=httpx.Timeout(30.0),
         )
-=======
-    @property
-    def key_missing(self) -> bool:
-        return not self._key
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         if self.key_missing:
             raise MissingSTTKey(self.name)
         audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
-        payload = {
+        gen: dict = {"temperature": 0.0, "maxOutputTokens": 1024}
+        # Transcribing needs no reasoning. With thinking on, the thinking tokens count against
+        # maxOutputTokens and can leave no text at all (an empty transcript), and it costs seconds.
+        # Dedicated transcribe models do not think at all and refuse the setting.
+        if "transcribe" not in self.model.lower():
+            gen["thinkingConfig"] = {"thinkingBudget": 0}
+        payload: dict = {
             "contents": [
                 {
                     "role": "user",
@@ -206,19 +211,19 @@ class GeminiTranscription:
                     ],
                 }
             ],
-            # Transcribing needs no reasoning. With thinking on, the thinking tokens count against
-            # maxOutputTokens and can leave no text at all (an empty transcript), and it costs seconds.
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": 1024,
-                "thinkingConfig": {"thinkingBudget": 0},
-            },
+            "generationConfig": gen,
         }
         t0 = time.perf_counter()
         resp = await self._post(payload)
-        if resp.status_code == 400 and "thinking" in resp.text.lower():
+        if resp.status_code == 400 and gen.pop("thinkingConfig", None) is not None:
             # This model cannot switch thinking off: ask again without the setting.
-            payload["generationConfig"].pop("thinkingConfig")
+            resp = await self._post(payload)
+        # High demand (503) or a rate limit (429) is transient: retry twice
+        # so a short "Jarvis" is not lost.
+        for wait in (0.4, 0.9):
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                break
+            await asyncio.sleep(wait)
             resp = await self._post(payload)
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:

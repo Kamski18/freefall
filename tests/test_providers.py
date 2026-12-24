@@ -89,7 +89,7 @@ def test_gemini_stream(mock, monkeypatch):
     body = json.loads(req.content)
     assert body["systemInstruction"]["parts"][0]["text"] == "sys"
     assert "inline_data" in body["contents"][0]["parts"][0]
-    assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal"}
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
 
 
 def test_openrouter_and_compatible(mock, monkeypatch):
@@ -113,6 +113,21 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     collect(local, images=())
     assert seen[1].url.host == "localhost" and seen[1].url.port == 11434
     assert "authorization" not in seen[1].headers
+    assert json.loads(seen[1].content)["keep_alive"] == -1  # stays in memory between turns
+
+
+def test_nvidia_nim_uses_the_compatible_api_with_reasoning_off(mock, monkeypatch):
+    seen = mock(lambda _: sse([{"choices": [{"delta": {"content": "click 1 2\n"}}]}]))
+    cfg = cfg_with(monkeypatch, NVIDIA_API_KEY="nim-key")
+    p = get_provider("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", cfg)
+
+    assert collect(p) == ["click 1 2\n"]
+    request = seen[0]
+    assert request.url.host == "integrate.api.nvidia.com"
+    assert request.headers["authorization"] == "Bearer nim-key"
+    body = json.loads(request.content)
+    assert body["model"] == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert body["reasoning_effort"] == "none"
 
 
 def test_deepseek_stream(mock, monkeypatch):
@@ -397,6 +412,7 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     from freefall.providers.gemini import default_thinking
 
     assert default_thinking("gemini-2.5-flash") == {"thinkingBudget": 0}
+    assert default_thinking("gemini-3.1-flash-lite") == {"thinkingBudget": 0}
     assert default_thinking("gemini-3.5-flash-lite") == {"thinkingLevel": "minimal"}
     assert default_thinking("gemini-3.8-flash") == {"thinkingLevel": "low"}
     assert default_thinking("gemini-3-pro") is None
@@ -438,3 +454,109 @@ def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypa
     with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+def test_failover_specs_lists_every_vendor_with_a_key(monkeypatch):
+    from freefall.providers import failover_specs
+
+    cfg = cfg_with(monkeypatch, OPENROUTER_API_KEY="o", GEMINI_API_KEY="g", OPENAI_API_KEY="a")
+    specs = failover_specs("openrouter:google/gemini-3.1-flash-lite", cfg)
+    assert specs[0] == "openrouter:google/gemini-3.1-flash-lite"
+    assert "gemini:gemini-3.1-flash-lite" in specs and "openai:gpt-6-luna" in specs
+
+
+def test_failover_provider_moves_to_next_key_when_out_of_credit(monkeypatch):
+    from freefall.providers import FailoverProvider
+
+    class Dead:
+        name = "openrouter:dead"
+        coordinate_space = "norm1000"
+        timing = None
+
+        async def stream(self, messages, **kw):
+            raise ProviderError("HTTP 402 from openrouter.ai: add credits (402)")
+            yield ""
+
+    class Live:
+        name = "gemini:live"
+        coordinate_space = "norm1000"
+        timing = None
+
+        async def stream(self, messages, **kw):
+            yield "ok"
+
+    p = FailoverProvider(["openrouter:dead", "gemini:live"], Config())
+    p._providers.update({"openrouter:dead": Dead(), "gemini:live": Live()})
+
+    async def go():
+        return [c async for c in p.stream(MSGS)]
+
+    assert asyncio.run(go()) == ["ok"]
+    assert p.name == "gemini:live"
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_single_cloud_key_falls_back_to_a_local_model(mock, monkeypatch, status):
+    from freefall.providers import planning_provider
+
+    def response(request):
+        if request.url.host == "generativelanguage.googleapis.com":
+            message = "quota exhausted" if status == 429 else "temporarily unavailable"
+            return httpx.Response(status, json={"error": {"message": message, "code": status}})
+        if request.url.port != 11434:
+            return httpx.Response(503)  # LM Studio and vLLM are not running.
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen3-vl:4b"}, {"id": ""}, "not a model"]})
+        return sse([{"choices": [{"delta": {"content": "done locally\n"}}]}])
+
+    seen = mock(response)
+    monkeypatch.setenv("GEMINI_API_KEY", "dead-key")
+    cfg = Config(key_envs={"gemini": ["GEMINI_API_KEY"]})
+    p = planning_provider("gemini:gemini-3.1-flash-lite", cfg)
+
+    assert collect(p) == ["done locally\n"]
+    assert p.name == "ollama:qwen3-vl:4b"
+    assert {request.url.port for request in seen if request.method == "GET"} == {11434, 1234, 8000}
+    assert seen[-1].url.path == "/v1/chat/completions"
+
+
+def test_swarm_provider_escalates_once_to_the_strong_model():
+    from freefall.providers import SwarmProvider
+
+    class Model:
+        def __init__(self, name, text):
+            self.name = name
+            self.text = text
+            self.calls = 0
+            self.timing = None
+            self.coordinate_space = "norm1000"
+            self.supports_images = True
+
+        async def stream(self, messages, **kw):
+            self.calls += 1
+            yield self.text
+
+    fast, strong = Model("gemini:fast", "fast\n"), Model("openrouter:strong", "strong\n")
+    swarm = SwarmProvider(fast, strong)
+
+    assert collect(swarm) == ["fast\n"]
+    assert swarm.name == "gemini:fast" and swarm.strong_name == "openrouter:strong"
+    assert swarm.escalate("stuck") is True and swarm.name == "openrouter:strong"
+    assert collect(swarm) == ["strong\n"]
+    assert swarm.escalate("again") is False
+    assert fast.calls == 1 and strong.calls == 1
+
+
+def test_planning_provider_attaches_a_strong_backup_when_its_key_exists(monkeypatch):
+    from freefall.providers import SwarmProvider, planning_provider
+
+    cfg = cfg_with(monkeypatch, GEMINI_API_KEY="g", OPENROUTER_API_KEY="o")
+    p = planning_provider("gemini:gemini-3.1-flash-lite", cfg)
+    assert isinstance(p, SwarmProvider)
+    assert p.name == "gemini:gemini-3.1-flash-lite"
+    assert p.strong_name == "gemini:gemini-3.5-flash-lite"
+    # A configured strong model is not its own backup: escalate past it.
+    from freefall.providers import swarm_strong_specs
+
+    strong = swarm_strong_specs("gemini:gemini-3.5-flash-lite", cfg)
+    assert strong[0] == "openrouter:qwen/qwen3-vl-235b-a22b-instruct"

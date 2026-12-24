@@ -28,9 +28,15 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// false: the brain never asks for confirmation (only the owner app may set it).
+    pub confirmations: Option<bool>,
+    /// The owner token of the brain this app started (None for another brain).
+    pub owner_token: Option<String>,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// `wake_name` in session.create: always-hearing wake mode (None = off).
+    pub wake_name: Option<String>,
 }
 
 impl ClientConfig {
@@ -41,7 +47,10 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            confirmations: None,
+            owner_token: None,
             platform: platform_of(client_name).map(str::to_string),
+            wake_name: None,
         }
     }
 }
@@ -58,6 +67,7 @@ pub struct Client<T: Transport> {
     b: Backends,
     started: Instant,
     ids: u64,
+    audio_seq: u32,
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
@@ -95,6 +105,7 @@ impl<T: Transport> Client<T> {
             b,
             started: Instant::now(),
             ids: 0,
+            audio_seq: 0,
             session: None,
             seq: 0,
             frames: VecDeque::new(),
@@ -148,6 +159,9 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.b.input.can_copy() {
+            capabilities.push(CAPABILITIES[2].to_string()); // copy X Y W H screenshots
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -169,7 +183,10 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            confirmations: self.cfg.confirmations,
+            owner_token: self.cfg.owner_token.clone(),
             platform: self.cfg.platform.clone(),
+            wake_name: self.cfg.wake_name.clone(),
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
@@ -183,6 +200,45 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// The user's local memory (recent tasks, stated preferences) as planner
+    /// context. The brain keeps it in the session only; "" clears it.
+    pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
+        self.send(
+            ev::MEMORY_SET,
+            &crate::protocol::brain::MemorySet { text: text.to_string() },
+        )
+    }
+
+    /// Push-to-talk: one PCM16 24 kHz mono chunk as a binary audio frame.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if pcm.is_empty() || self.stopped {
+            return Ok(());
+        }
+        self.audio_seq += 1;
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm))
+    }
+
+    /// Always-hearing wake audio: one PCM16 24 kHz mono chunk for the wake
+    /// stream (media kind 4). The brain cuts it into utterances and wakes on
+    /// the configured name; it never becomes a task until the name is heard.
+    pub fn send_wake_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        // Always-hearing audio is never dropped by a stop: after Stop or Esc
+        // the user still says the wake name to start the next task.
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        self.audio_seq += 1;
+        self.t
+            .send_binary(media::encode(MediaKind::WakeAudio, self.now(), self.audio_seq, pcm))
+    }
+
+    /// Push-to-talk released: the brain transcribes what was sent. Carries the
+    /// pointer at that moment, so a spoken instant command lands where it points.
+    pub fn end_audio(&mut self, pointer: Point) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({ "pointer": pointer }))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -204,16 +260,12 @@ impl<T: Transport> Client<T> {
                 return Ok(false);
             }
         };
-<<<<<<< HEAD
-        let Some(frame) = self.b.capture.grab(display, &plan)? else {
-            return Ok(false); // screen unchanged: nothing new to send
-        };
-=======
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
-        let frame = self.b.capture.grab(display, &plan)?;
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
+        let Some(frame) = self.b.capture.grab(display, &plan)? else {
+            return Ok(false); // screen unchanged: nothing new to send
+        };
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -367,7 +419,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::LiveTranscript(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -451,13 +503,32 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             return self.open(target);
         }
-        let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self
-            .frames
-            .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
-            .ok_or("no_frame_mapping")?;
+        if let Line::Copy { .. } = &line {
+            return self.copy(c, &line);
+        }
+        let needs_map = matches!(
+            &line,
+            Line::Move { .. } | Line::Click { .. } | Line::Double { .. } | Line::Drag { .. } | Line::Scroll { .. }
+        );
+        let mapping = if needs_map {
+            let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
+            // The turn's frame may have been dropped while newer ones arrived
+            // (a video, a streaming page): the newest mapping still places the screen.
+            *self
+                .frames
+                .iter()
+                .find(|(s, _)| *s == seq)
+                .or_else(|| self.frames.back())
+                .map(|(_, m)| m)
+                .ok_or("no_frame_mapping")?
+        } else {
+            // Keyboard and wait lines need no frame. The turn's frame may
+            // have been dropped while the client kept sending newer ones.
+            self.frames.back().map(|(_, m)| *m).unwrap_or(Mapping {
+                region: [0.0; 4],
+                frame: [0, 0],
+            })
+        };
         let events = plan::plan(&line, &mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
@@ -477,7 +548,6 @@ impl<T: Transport> Client<T> {
         }
     }
 
-<<<<<<< HEAD
     /// The confirmation waiting for a UI answer (ConfirmPolicy::Ask).
     pub fn pending_confirm(&self) -> Option<&ConfirmRequest> {
         self.pending_confirm.as_ref()
@@ -504,14 +574,25 @@ impl<T: Transport> Client<T> {
     pub fn stop(&mut self) -> Result<(), String> {
         self.stopped = true;
         let released = self.release_input();
+        self.wake = None;
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        let at = self.now();
+        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: stopped by the user".into()),
+            observed: None,
+        }));
         self.send(
             ev::INPUT_NACK,
             &InputNack {
                 scope: NackScope::Escape,
-                cmd_ids: self.in_flight.clone(),
+                cmd_ids,
                 released,
             },
-        )
+        )?;
+        self.send_results()
     }
 
     /// A new request after `stop`: the session listens again.
@@ -519,13 +600,9 @@ impl<T: Transport> Client<T> {
         self.stopped = false;
     }
 
-    /// Let go of every key and button the agent holds (drive mode). Returns
-    /// the names released; a failure is logged, never fatal.
-=======
     /// Let go of every key and button the agent holds (drive mode), as a stop
     /// does: a held mouse button goes back to where it went down first.
     /// Returns the names released; a failure is logged, never fatal.
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
     pub fn release_input(&mut self) -> Vec<String> {
         self.release(true)
     }
@@ -570,6 +647,95 @@ impl<T: Transport> Client<T> {
             }
         }
         Ok(strongest)
+    }
+
+    /// `copy X Y W H`: the brain cut the region out of the frame and sent it
+    /// as a base64 PNG with the line (`WireCommand::image`). The client asks
+    /// the capture backend for a full-resolution still of the same region,
+    /// glides the pointer across it in Drive mode, and puts the picture on
+    /// the clipboard. Dry-run plans it; a client that cannot copy says so
+    /// instead of acknowledging.
+    fn copy(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+        if self.cfg.mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": ["copy"] }));
+        }
+        if !self.b.input.can_copy() {
+            return Err("bad_command: this client cannot put a picture on the clipboard".into());
+        }
+        let image = c.image.as_ref().ok_or("bad_command: copy line without an image")?;
+        let Line::Copy { x, y, w, h } = *line else {
+            return Err("bad_command: copy called without a copy line".into());
+        };
+        let mut png = image.png.clone();
+        let mut corners = None;
+        let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
+        // The screen may have sent newer frames while the model planned (a
+        // video, a scroll): the newest mapping still places the same region,
+        // so the full-resolution still and the glide are not lost then.
+        let mapping = self
+            .frames
+            .iter()
+            .find(|(s, _)| *s == seq)
+            .or_else(|| self.frames.back())
+            .map(|(_, m)| *m);
+        if let Some(m) = mapping
+            && m.frame[0] > 0
+            && m.frame[1] > 0
+        {
+            let [rx, ry, rw, rh] = m.region;
+            let sx = rw / m.frame[0] as f64;
+            let sy = rh / m.frame[1] as f64;
+            // The model's box can sit tight on text: pad it a little so
+            // letters at the edges are not cut off.
+            let pad = 12.0;
+            let fx = (x as f64 - pad).max(0.0);
+            let fy = (y as f64 - pad).max(0.0);
+            let fw = (x as f64 + w as f64 + pad).min(m.frame[0] as f64) - fx;
+            let fh = (y as f64 + h as f64 + pad).min(m.frame[1] as f64) - fy;
+            let rect = [rx + fx * sx, ry + fy * sy, fw * sx, fh * sy];
+            corners = Some(((rect[0], rect[1]), (rect[0] + rect[2], rect[1] + rect[3])));
+            if let Some(bytes) = self.still(rect)? {
+                png = b64_encode(&bytes);
+            }
+        }
+        if self.cfg.mode == Mode::Drive
+            && let Some((from, to)) = corners
+        {
+            self.b.input.glide(from, to);
+        }
+        let via = self.b.input.copy_image(&png)?;
+        Ok(json!({ "via": via }))
+    }
+
+    /// A full-resolution PNG of `rect` (global points) from the capture
+    /// backend, clipped to the scope's capture plan. None when the backend
+    /// has no still or the region is off the display.
+    fn still(&mut self, rect: [f64; 4]) -> Result<Option<Vec<u8>>, String> {
+        if self.guard.tripped().is_some() {
+            return Ok(None);
+        }
+        let display = self.cfg.scope.display();
+        self.b.capture.refresh();
+        let Some(bounds) = self.b.capture.display_bounds(display) else {
+            return Ok(None);
+        };
+        let windows = self.b.capture.windows();
+        let Ok(base) = privacy::plan_capture(&self.cfg.scope, bounds, &windows) else {
+            return Ok(None);
+        };
+        let x1 = rect[0].max(base.region[0]);
+        let y1 = rect[1].max(base.region[1]);
+        let x2 = (rect[0] + rect[2]).min(base.region[0] + base.region[2]);
+        let y2 = (rect[1] + rect[3]).min(base.region[1] + base.region[3]);
+        if x2 <= x1 || y2 <= y1 {
+            return Ok(None);
+        }
+        let plan = privacy::CapturePlan {
+            region: [x1, y1, x2 - x1, y2 - y1],
+            keep: base.keep,
+            windows: base.windows,
+        };
+        self.b.capture.still(display, &plan)
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
@@ -717,9 +883,43 @@ impl<T: Transport> Client<T> {
     }
 }
 
+fn b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(TABLE[(n >> 18 & 63) as usize] as char);
+        out.push(TABLE[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_rfc_examples() {
+        assert_eq!(super::b64_encode(b""), "");
+        assert_eq!(super::b64_encode(b"f"), "Zg==");
+        assert_eq!(super::b64_encode(b"fo"), "Zm8=");
+        assert_eq!(super::b64_encode(b"foo"), "Zm9v");
     }
 }

@@ -14,16 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::fakes;
-<<<<<<< HEAD
-
-/// How often the client asks for a frame: 10 Hz, fast enough that the brain
-/// sees the screen react in real time. An unchanged screen sends nothing
-/// (push-capture backends), so the cost of the tick stays low.
-const FRAME_EVERY: Duration = Duration::from_millis(100);
-use crate::privacy::{CaptureScope, TargetBinding};
-=======
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
@@ -68,7 +59,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // Drive moves the user's real pointer and keyboard: it needs the explicit
     // --allow-drive flag (the headless client's consent flow).
     if a.mode == Mode::Drive && !a.allow_drive {
-        return Err("drive mode needs consent: add --allow-drive to let Freefall move your real mouse and keyboard".into());
+        return Err(
+            "drive mode needs consent: add --allow-drive to let Freefall move your real mouse and keyboard".into(),
+        );
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
@@ -198,42 +191,6 @@ pub fn run_with_output(
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
-<<<<<<< HEAD
-    if let Some(text) = &a.text {
-        c.send_text(text)?;
-    }
-    let deadline = Instant::now() + Duration::from_secs(a.seconds);
-    let mut next_frame = Instant::now();
-    let mut ended = false;
-    while Instant::now() < deadline && !ended {
-        c.poll_user()?;
-        if c.stopped() {
-            break;
-        }
-        // Wait for the brain at most until the next frame tick (50 ms at most,
-        // so user input and the deadline are seen promptly).
-        let wait = next_frame
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(50));
-        let event = c.pump(wait)?;
-        if let Some(BrainEvent::TaskUpdated(t)) = &event
-            && matches!(t.state.as_str(), "done" | "stopped")
-        {
-            ended = true;
-        }
-        if c.stopped() {
-            break; // Esc twice while a batch ran
-        }
-        if matches!(event, Some(BrainEvent::Commands(_))) {
-            // The brain waits for the screen to react: capture right away.
-            next_frame = Instant::now();
-        }
-        if Instant::now() >= next_frame {
-            c.capture_once()?;
-            next_frame = Instant::now() + FRAME_EVERY;
-        }
-    }
-=======
     let outcome = match &a.text {
         None => Ok(()), // a connection check
         Some(text) => {
@@ -242,7 +199,6 @@ pub fn run_with_output(
             wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
         }
     };
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();

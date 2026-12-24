@@ -30,6 +30,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openrouter": ["OPENROUTER_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
+    "nvidia": ["NVIDIA_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
@@ -45,6 +46,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com",
     "vercel": "https://ai-gateway.vercel.sh/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
@@ -291,7 +293,7 @@ class Config:
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
-            value = os.environ.get(name)
+            value = (os.environ.get(name) or "").strip()
             if value:
                 return value
         return None
@@ -299,7 +301,7 @@ class Config:
     def api_key_source(self, vendor: str) -> str | None:
         """Name of the env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
-            if os.environ.get(name):
+            if (os.environ.get(name) or "").strip():
                 return name
         return None
 

@@ -92,6 +92,21 @@ fn button(title: &str, rect: [i64; 4], enabled: bool) -> AxNode {
 }
 
 #[test]
+fn push_to_talk_sends_pcm_chunks_then_the_pointer_on_release() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.send_audio(&[]).unwrap(); // nothing to send
+    c.send_audio(&[1, 0, 2, 0]).unwrap();
+    let first = brain.expect("media");
+    assert_eq!(first["kind"], json!(2));
+    assert_eq!(first["seq"], json!(1));
+    c.send_audio(&[3, 0]).unwrap();
+    assert_eq!(brain.expect("media")["seq"], json!(2));
+    c.end_audio(Point { x: 120.0, y: 340.0 }).unwrap();
+    let end = brain.expect("input.audio.end");
+    assert_eq!(end["pointer"], json!({"x": 120.0, "y": 340.0}));
+}
+
+#[test]
 fn frames_say_they_were_captured_after_the_inputs_before_them() {
     // The brain's settle counts a frame captured after a command's `at` as
     // showing that command, even when the frame beats the acknowledgement.
@@ -133,14 +148,15 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     assert_eq!(results[0]["ok"], true, "{results}");
     assert_eq!(results[0]["observed"]["planned"][0], "mouse_move 10.5 20.5");
     assert_eq!(results[1]["ok"], true);
-    assert_eq!(results[2]["error"], "no_frame_mapping");
+    // Unknown frame: the newest mapping still places the screen.
+    assert_eq!(results[2]["ok"], true, "{results:?}");
 
     let results = send(json!({"frame_seq": 99, "cmds": [
         {"cmd_id": "override", "line": "click 10 20", "frame_seq": 1},
         {"cmd_id": "unavailable", "line": "click 10 20", "seq": 1}
     ]}));
     assert_eq!(results[0]["ok"], true);
-    assert_eq!(results[1]["error"], "no_frame_mapping");
+    assert_eq!(results[1]["ok"], true, "{results:?}");
 
     let results = send(json!({"cmds": [
         {"cmd_id": "legacy", "line": "click 10 20", "seq": 1},
@@ -178,7 +194,7 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
     );
     assert_eq!(r[1]["observed"]["planned"], json!(["unicode 5 chars"]));
     assert_eq!(r[2]["observed"]["via"], json!("noop"));
-    assert_eq!(r[3]["error"], json!("no_frame_mapping"));
+    assert_eq!(r[3]["observed"]["via"], json!("dry-run"));
     assert!(r[4]["error"].as_str().unwrap().starts_with("bad_command: mode drive"));
     assert_eq!(r[5]["error"], json!("no_target_app"));
     assert!(h.posted.borrow().is_empty(), "dry-run never posts");
@@ -230,10 +246,18 @@ fn ask_policy_keeps_the_confirmation_for_the_ui_and_stop_pauses_acting() {
     // Stop (the GUI's button): the brain is told, and commands stop until resume.
     c.stop().unwrap();
     assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
-    let results = command(&mut brain, &mut c, json!([{"cmd_id": "c2", "line": "say \"hi\"", "mode": "dry-run"}]));
+    let results = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c2", "line": "say \"hi\"", "mode": "dry-run"}]),
+    );
     assert_eq!(results[0]["ok"], json!(false), "stopped");
     c.resume();
-    let results = command(&mut brain, &mut c, json!([{"cmd_id": "c3", "line": "say \"hi\"", "mode": "dry-run"}]));
+    let results = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c3", "line": "say \"hi\"", "mode": "dry-run"}]),
+    );
     assert_eq!(results[0]["ok"], json!(true), "acts again after resume");
 }
 
@@ -450,7 +474,7 @@ fn windows_private_session_announces_the_selected_display_before_the_first_frame
                 on_screen: true,
             }]
         }
-        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
             self.0.grab(display, plan)
         }
     }
@@ -529,7 +553,7 @@ fn each_capture_cycle_reads_the_live_display_layout() {
                 on_screen: true,
             }]
         }
-        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
             self.inner.grab(display, plan)
         }
     }
@@ -928,4 +952,93 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
     let once = ["key_down shift", "key_up shift"];
     assert_eq!(posted, [once, once].concat(), "never `press a`");
+}
+
+#[test]
+fn copy_keeps_the_full_still_and_glide_when_the_frame_moved_on() {
+    // A video keeps sending frames while the model plans: by the time `copy`
+    // arrives the frame it names is gone. The newest mapping still places the
+    // same region, so the full-resolution still and the glide must still run.
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+
+    struct Stills(fakes::FakeCapture);
+    impl Capture for Stills {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.0.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.0.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            self.0.windows()
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
+            self.0.grab(display, plan)
+        }
+        fn still(&mut self, _display: u32, _plan: &CapturePlan) -> Result<Option<Vec<u8>>, String> {
+            Ok(Some(b"STILLPNG".to_vec()))
+        }
+    }
+
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, h) = fakes::backends(None);
+    backends.capture = Box::new(Stills(fakes::FakeCapture::new()));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    for _ in 0..17 {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+    }
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "shot", "line": "copy 0 0 640 400", "frame_seq": 1, "mode": "drive",
+            "image": {"png": "iVBORw0KGgo=", "width": 4, "height": 4}
+        }]),
+    );
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+    assert_eq!(
+        h.copied.borrow()[0],
+        "U1RJTExQTkc=",
+        "the full-resolution still is on the clipboard, not the brain's crop"
+    );
+    // 12 px of padding on each side keeps edge text from being cut off.
+    assert_eq!(*h.glided.borrow(), vec![((0.0, 0.0), (652.0, 412.0))]);
+}
+
+#[test]
+fn click_keeps_working_when_the_turn_frame_moved_on() {
+    // A streaming page sends new frames while the model plans. The client
+    // must not answer no_frame_mapping: the newest mapping places the screen.
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (backends, h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    for _ in 0..17 {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+    }
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "click 10 20", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+    assert!(!h.posted.borrow().is_empty());
 }

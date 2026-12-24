@@ -11,6 +11,8 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
 freefall-windows-app [--mode dry-run|background|drive] [--target APP]
 ```
 
+The MSI in [this fork's releases](https://github.com/Kamski18/freefall/releases) installs both binaries and the bundled brain (no Python or Rust needed); its Start menu entry **Freefall** runs `freefall-windows-app.exe`, which starts the brain itself.
+
 ## The window
 
 `freefall-windows-app` is the native Windows app: a tray icon and a borderless
@@ -26,11 +28,23 @@ Same parts as the macOS popover, in the same order:
   Working / Paused / Waiting for you / Error).
 - Sending line: what is shared, or the brain's note/error.
 - Ask field ("Ask Freefall to do something"; Enter sends, Esc hides).
-- Hint line: Hold `Ctrl+Alt+Space` to open, Instant: "scroll down".
+- Hint line: Hold `Ctrl+Space` to talk, Instant: "scroll down".
+- Wake name field: saved as `wake_name` (default `jarvis`); say it or a clear
+  command ("open Notepad", "take a screenshot") to wake the companion.
+- Voice check: room noise in dB, live microphone waveform, a **Good / OK /
+  Noisy / Too noisy** verdict with advice, and the live transcript
+  (`live.transcript`, partial while speaking, final when it stops). The
+  verdict uses the same room-noise floor as the wake detector.
+- Instant commands: common requests skip the model and run at once, including
+  "take a screenshot" (copies the whole screen to the clipboard at full
+  resolution, no Snipping Tool), web search, scroll, clipboard shortcuts and
+  opening apps. A planner `copy X Y W H` takes a full-resolution still with a
+  small edge margin; in Drive mode the pointer glides across the region while
+  a selection outline grows, then the picture goes on the clipboard.
 - Mode segments (Dry-run | Background | Drive | Guide) with the sliding
   selected pill and the mode note. Background needs a target app name
   (a field appears under the note); Drive asks for consent once.
-- Answer card (`say` text) with Copy and Dismiss.
+- Answer card (`say` text) with Copy and Dismiss; the text types on smoothly.
 - Now card: title, elapsed timer, Stop capsule, step rows with the macOS
   glyphs (check / x / pulse) sliding in.
 - Confirm card: countdown ring, Cancel and Now for `confirm.request`.
@@ -41,15 +55,28 @@ The Drop companion is a separate layered window: it follows the pointer
 (offset 24, 20 like macOS), breathes, and shows a capsule pill with the state
 dot, word and a stop button while a task runs; the pill and the stop button
 take clicks, everything else is click-through. The drop colour follows the
-state (canopy, amber when paused, red on error).
+state (canopy, amber when paused, red on error). When the wake name is heard,
+the companion docks at the top centre as a glowing sphere with a halo,
+orbiting sparks and a soft bounce, and a speech bubble under it types out each
+reply with the same easing as the Answer card. "stop" puts it back to sleep.
 
-Not in the window yet: voice push-to-talk (needs an STT key and microphone
-capture in the client), a floating confirm pill next to the companion (the
-confirm card is in the panel), speech bubbles for `say`, flight/trail to the
-action target, companion drawings, onboarding, History and Settings windows,
-and Live mode.
+Planner swarm: the brain starts with the fast planner and switches to a
+stronger backup model for the rest of the task if the fast one gets stuck,
+repeats actions without progress or keeps failing.
 
-Dry-run is the default. Full screen is the default capture scope; `--private
+- Voice: hold Ctrl+Space to talk (`win/mic.rs`, PCM16 to the brain's speech
+  to text), release to send. The panel's hint line shows the shortcut.
+- Hotkeys: Ctrl+Alt+Space opens and hides the panel; Ctrl+Alt+Q quits the
+  app; Esc hides it; Esc twice within a second stops everything (input
+  monitor).
+
+Not in the window yet: a floating confirm pill next to the companion (the
+confirm card is in the panel), flight/trail to the action target, companion
+drawings, spoken replies, onboarding, History and Settings windows, and Live
+mode. Step-by-step use, modes and hotkeys are in
+the root README under "The Windows app: install and use".
+
+Drive is the default (use `--mode dry-run` or `--mode background` to change it). Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
 running instance of that app (pid plus process creation time). The client
 prints what it shares before the first frame, and Windows draws its yellow
@@ -78,7 +105,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Part | Windows API | Decisions (tested on any OS) |
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
-| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, downscale to 1920 wide) |
+| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, downscale to 1280 wide) |
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |

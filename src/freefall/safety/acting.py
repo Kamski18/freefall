@@ -17,6 +17,7 @@ and two sessions in one brain exclude each other like two processes do.
 from __future__ import annotations
 
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -69,12 +70,17 @@ def _try_lock(fd: int) -> bool:
             return False
         return True
     if msvcrt is not None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
-        return True
+        # Windows releases a killed process's byte lock a few milliseconds
+        # after the process ends: retry briefly before saying it is held.
+        for attempt in range(20):
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                if attempt == 19:
+                    return False
+                time.sleep(0.005)
     return True  # no lock call on this system
 
 

@@ -16,13 +16,13 @@ from freefall.types import DisplayGeometry, Frame
 DISPLAY = DisplayGeometry(1, 0, 0, 1512, 982, 2.0)
 
 
-def make(script, decider=None, delay=0.0, **cfg):
+def make(script, decider=None, delay=0.0, provider=None, **cfg):
     clock = SessionClock()
     ring = FrameRing()
     ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, clock.now(), display=DISPLAY))
     backend = DryRunBackend()
     ks = KillSwitch()
-    provider = FakeProvider(script=script, chunk=5, delay_s=delay)
+    provider = provider or FakeProvider(script=script, chunk=5, delay_s=delay)
     decider = decider or FakeDecider({"risk": 0, "step_done": 0.9})
     brain = Brain(
         provider=provider,
@@ -516,3 +516,25 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+def test_stuck_fast_model_escalates_to_the_strong_swarm_model():
+    from freefall.providers import SwarmProvider
+
+    fast = FakeProvider(model="fast", script="scroll 640 400 0 500\n")
+    strong = FakeProvider(model="strong", script='done "strong finished"\n')
+    swarm = SwarmProvider(fast, strong)
+    brain, provider, backend, _ = make(
+        None,
+        provider=swarm,
+        decider=FakeDecider({"risk": 0, "step_done": 0.1}),
+        dry_run=False,
+        verify_done=False,
+        early_done_threshold=None,
+        app_response_timeout_s=0.01,
+    )
+    result = asyncio.run(brain.run("find the pricing table"))
+    assert result.status == "done" and result.turns == 3
+    assert swarm.escalated and swarm.name == "fake:strong"
+    assert len(fast.calls) == 2 and len(strong.calls) == 1
+    assert "planner model was upgraded" in strong.calls[0]["messages"][1].content

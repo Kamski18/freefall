@@ -24,7 +24,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 
@@ -186,7 +185,7 @@ def parse_startapps(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def make_plan(name: str, env, allow_focus: bool = True) -> Plan | str:
+def make_plan(name: str, env, allow_focus: bool = True, allow_shortcuts: bool = True) -> Plan | str:
     """What to do for `open "name"`, or an error text. Does nothing itself."""
     raw = name.strip()
     if not raw:
@@ -195,7 +194,7 @@ def make_plan(name: str, env, allow_focus: bool = True) -> Plan | str:
         path = env.expand(raw)
         if env.isdir(path):
             return Plan("folder", path, f"folder {path}")
-        return f"{raw!r} is not a folder. Apps are opened by name (open \"Chrome\"), not by path or link"
+        return f'{raw!r} is not a folder. Apps are opened by name (open "Chrome"), not by path or link'
     if not NAME_OK.match(raw):
         return f"{raw!r} is not an app or folder name"
     key = norm(raw)
@@ -216,14 +215,18 @@ def make_plan(name: str, env, allow_focus: bool = True) -> Plan | str:
         prog = env.program(exe) if re.fullmatch(r"[\w.-]+", exe) else None
         if prog:
             return Plan("file", prog, f"program {os.path.basename(prog)}")
-    link = pick_named(key, env.shortcuts())
+    link = pick_named(key, env.shortcuts()) if allow_shortcuts else None
     if link:
         return Plan("file", link, f"Start-menu shortcut {os.path.basename(str(link))}")
     if prog is None and key not in EXE_HINTS:
         prog = env.program(exe) if re.fullmatch(r"[\w.-]+", exe) else None
     if prog:
         return Plan("file", prog, f"program {os.path.basename(prog)}")
-    app = pick_named(key, env.start_apps())
+    apps = env.start_apps()
+    # Prefer a Start app that is a real .exe (a desktop app) over a packaged
+    # app id (a Store stub that can do nothing when the package is missing).
+    exes = [(n, a) for n, a in apps if os.path.isabs(a) and os.path.isfile(a)]
+    app = pick_named(key, exes) or pick_named(key, apps)
     if app:
         return Plan("appid", app, "Start app")
     return f"I could not find an app or folder called {raw!r}"
@@ -241,6 +244,13 @@ def open_target(name: str, dry_run: bool = False, env=None) -> OpenResult:
         err = env.run(plan)
         if err and plan.kind == "focus":  # could not raise the window: start it instead
             plan = make_plan(name, env, allow_focus=False)
+            if isinstance(plan, str):
+                return OpenResult(plan)
+            err = env.run(plan)
+        if err and plan.how.startswith("Start-menu shortcut"):
+            # A stale shortcut (an app update moves its exe) fails to launch:
+            # try the other sources, such as the registered Start app.
+            plan = make_plan(name, env, allow_focus=False, allow_shortcuts=False)
             if isinstance(plan, str):
                 return OpenResult(plan)
             err = env.run(plan)
@@ -460,11 +470,21 @@ class SystemEnv:
         if plan.kind == "focus":
             return None if focus_window(int(plan.target)) else "could not bring the window to the front"
         if plan.kind in ("folder", "file"):
-            os.startfile(str(plan.target))  # type: ignore[attr-defined]  # Windows only
+            try:
+                os.startfile(str(plan.target))  # type: ignore[attr-defined]  # Windows only
+            except OSError as exc:
+                return f"could not open {str(plan.target)!r}: {exc}"
             return None
         if plan.kind == "appid":
+            target = str(plan.target)
+            if os.path.isabs(target) and os.path.isfile(target):  # a desktop app: start its .exe
+                try:
+                    os.startfile(target)  # type: ignore[attr-defined]  # Windows only
+                except OSError as exc:
+                    return f"could not open {target!r}: {exc}"
+                return None
             subprocess.Popen(
-                ["explorer.exe", "shell:AppsFolder\\" + str(plan.target)],
+                ["explorer.exe", "shell:AppsFolder\\" + target],
                 creationflags=0x08000000,
             )
             return None

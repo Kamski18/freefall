@@ -163,7 +163,9 @@ impl Capture for RecordingCapture {
         self.inner.windows()
     }
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
-        let Some(f) = self.inner.grab(display, plan)? else { return Ok(None) };
+        let Some(f) = self.inner.grab(display, plan)? else {
+            return Ok(None);
+        };
         assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8], "a JPEG");
         self.frames.borrow_mut().push((f.owner, f.width, f.height));
         Ok(Some(f))
@@ -317,12 +319,8 @@ fn full_screen_capture_sends_the_primary_display() {
     let bounds = b.capture.display_bounds(1).unwrap();
     eprintln!("capture e2e: display 1 is {bounds:?}, grabbing");
     let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
-<<<<<<< HEAD
     let f = b.capture.grab(1, &plan).unwrap().unwrap();
-=======
-    let f = b.capture.grab(1, &plan).unwrap();
     eprintln!("capture e2e: frame {}x{}", f.width, f.height);
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);

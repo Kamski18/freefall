@@ -19,7 +19,7 @@ import pytest
 
 from freefall.audio import read_wav
 from freefall.audio.sources import resample
-from freefall.audio.utterance import clean_transcript, heard_speech, is_stop
+from freefall.audio.utterance import clean_transcript, heard_speech, is_command, is_stop
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 
@@ -126,6 +126,43 @@ def test_stop_words(text):
 )
 def test_not_stop_words(text):
     assert not is_stop(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Open Chrome",
+        "click the show more button",
+        "scroll down",
+        "Take a screenshot",
+        "Can you go to my Chrome?",
+        "please mute",
+        "type hello world",
+    ],
+)
+def test_clear_english_commands(text):
+    assert is_command(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "asdf qwer",
+        "buka krom",
+        "افتح الملاحظات",
+        "ouvre les notes",
+        "hello there",
+        "prayer times",
+        "open",
+        "click",
+        "what time is it",
+        "[BLANK_AUDIO]",
+        "",
+        None,
+    ],
+)
+def test_unclear_or_foreign_speech_is_ignored(text):
+    assert not is_command(text)
 
 
 # -------------------------------------------------------- through the wire
@@ -377,3 +414,194 @@ def test_cloud_speech_names_openai_and_sends_the_audio_once(offline, monkeypatch
     wire(cfg, body, monkeypatch)
     assert posts == ["https://api.openai.com/v1/audio/transcriptions"]
     assert offline == []
+
+
+def test_wake_runs_a_clear_command_without_wake_name():
+    from freefall.server.session import Session
+
+    async def run():
+        cfg = Config(stt="fake:Take a screenshot", decider="local", dry_run=False)
+        s = Session(cfg)
+        s.wake_name = "jarvis"
+        started = []
+
+        async def fake_start(text, user=False):
+            started.append(text)
+            return {}
+
+        async def fake_label(label):
+            pass
+
+        s.start = fake_start
+        s.label = fake_label
+        await s.handle_wake(b"\x00\x20" * 24000)  # loud enough: heard speech
+        assert started == ["Take a screenshot"]
+
+    asyncio.run(run())
+
+
+def test_wake_stream_learns_room_noise_and_hears_jarvis_at_once():
+    """Fan noise above -45 dBFS opened the wake VAD at once and held the
+    utterance open until its cap: "Jarvis" waited a minute. The first half
+    second now sets the room floor, so the name ends one short utterance."""
+    import array
+    import math
+    import random
+
+    from freefall.server.session import Session
+
+    rate = 24000
+
+    def fan(seconds, seed=3):
+        rng = random.Random(seed)
+        return array.array(
+            "h", (max(-32768, min(32767, int(rng.gauss(0, 300)))) for _ in range(int(rate * seconds)))
+        ).tobytes()
+
+    def say(seconds):
+        return array.array(
+            "h", (int(8000 * math.sin(2 * math.pi * 220 * i / rate)) for i in range(int(rate * seconds)))
+        ).tobytes()
+
+    async def run():
+        cfg = Config(stt="fake:Jarvis", decider="local", dry_run=False)
+        s = Session(cfg)
+        s.wake_name = "jarvis"
+        heard = []
+
+        async def fake_handle(pcm):
+            heard.append(len(pcm) / 2 / rate)
+
+        s.handle_wake = fake_handle
+        # Digital silence while the mic starts must not set the room floor.
+        stream = b"\x00\x00" * (rate // 2) + fan(3.0) + say(1.5) + fan(2.0)
+        step = rate // 20 * 2  # 50 ms chunks, as the Windows app sends them
+        for i in range(0, len(stream), step):
+            s.feed_wake(stream[i : i + step])
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        # One utterance: the 1.5 s word plus the 0.5 s hangover, not the noise.
+        assert len(heard) == 1 and 1.8 <= heard[0] <= 3.0, heard
+
+    asyncio.run(run())
+
+
+def test_speaking_emits_a_live_transcript_then_the_final_one(monkeypatch):
+    """The app panel shows words while the user is still talking: a partial
+    after enough audio, and the clean final transcript when the VAD closes."""
+    import array
+    import math
+    import random
+
+    from freefall.server.session import Session
+
+    rate = 24000
+
+    class Stub:
+        async def transcribe(self, pcm, r):
+            secs = len(pcm) / 2 / r
+            return "Jarvis open Chrome" if secs >= 1.2 else "Jarvis"
+
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda spec, cfg: Stub())
+
+    def fan(seconds, seed=4):
+        rng = random.Random(seed)
+        return array.array(
+            "h", (max(-32768, min(32767, int(rng.gauss(0, 300)))) for _ in range(int(rate * seconds)))
+        ).tobytes()
+
+    def say(seconds):
+        return array.array(
+            "h", (int(8000 * math.sin(2 * math.pi * 220 * i / rate)) for i in range(int(rate * seconds)))
+        ).tobytes()
+
+    async def run():
+        cfg = Config(stt="fake:x", decider="local", dry_run=False)
+        s = Session(cfg)
+        s.wake_name = "jarvis"
+        seen = []
+        started = []
+
+        async def emit(kind, **data):
+            if kind == "live.transcript":
+                seen.append((data["text"], data["final"]))
+
+        async def fake_start(text, user=False):
+            started.append(text)
+            return {}
+
+        async def noop(*args, **kwargs):
+            pass
+
+        s.emit = emit
+        s.start = fake_start
+        s.stop = noop
+        step = rate // 20 * 2  # 50 ms chunks
+        stream = fan(0.6) + say(2.4) + fan(0.8)
+        for i in range(0, len(stream), step):
+            s.feed_wake(stream[i : i + step])
+            await asyncio.sleep(0)  # let a due partial finish during speech
+        seen_partials = [text for text, final in seen if not final]
+        assert seen_partials, seen
+        assert seen_partials[0] == "Jarvis open Chrome", seen
+        await asyncio.sleep(0.02)
+        assert seen[-1] == ("Jarvis open Chrome", True), seen
+        assert started == ["open Chrome"], started
+
+    asyncio.run(run())
+
+
+def test_wake_accepts_close_wake_name_and_ignores_noise():
+    from freefall.audio.utterance import is_request, wake_remainder
+
+    assert wake_remainder("Jervis, open Chrome", "jarvis") == "open Chrome"
+    assert wake_remainder("Jarvis's open Chrome", "jarvis") == "open Chrome"
+    assert wake_remainder("Javris open Chrome", "jarvis") == "open Chrome"
+    assert wake_remainder("Travis, open Chrome", "jarvis") is None
+    assert wake_remainder("[BLANK_AUDIO]", "jarvis") is None
+    assert is_request("[BLANK_AUDIO]") is False
+    assert is_request("what is the date today?") is True
+
+
+def test_wake_wakes_on_name_and_hears_every_later_request(monkeypatch):
+    """ "Jarvis, OpaCrow" (misheard "open Chrome") wakes the app and starts no
+    task; the next request runs even without a command verb."""
+    from freefall.server.session import Session
+
+    pending = ["Jarvis, OpaCrow.", "what is the date today?"]
+
+    class Stub:
+        async def transcribe(self, pcm, rate):
+            return pending.pop(0)
+
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda spec, cfg: Stub())
+
+    async def run():
+        cfg = Config(stt="fake:x", decider="local", dry_run=False)
+        s = Session(cfg)
+        s.wake_name = "jarvis"
+        started = []
+        labels = []
+
+        async def fake_start(text, user=False):
+            started.append(text)
+            return {}
+
+        async def fake_stop():
+            pass
+
+        async def fake_label(label):
+            labels.append(label)
+
+        s.start = fake_start
+        s.stop = fake_stop
+        s.label = fake_label
+        loud = b"\x00\x20" * 24000
+        await s.handle_wake(loud)
+        assert s.wake_awake is True
+        assert labels == ["Listening"]
+        assert started == []
+        await s.handle_wake(loud)
+        assert started == ["what is the date today?"]
+
+    asyncio.run(run())

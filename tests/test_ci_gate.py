@@ -158,7 +158,7 @@ def test_windows_skip_list_names_only_tests_that_exist():
     for node_id, reason in mod.WINDOWS_KNOWN_FAILURES.items():
         assert reason.strip(), node_id
         rel, name = node_id.split("::")
-        tree = ast.parse((ROOT / rel).read_text())
+        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
         names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         if name not in names:
             missing.append(node_id)

@@ -54,6 +54,13 @@ from ws_test_server import APP_OWNER_TOKEN, socket_dir, ws_connection
         ("press\u00a0cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
         ("press return", "press", dict(keys=("return",))),
+        ("screenshot", "screenshot", {}),
+        ("take a screenshot", "screenshot", {}),
+        ("screenshot the screen", "screenshot", {}),
+        ("capture screen", "screenshot", {}),
+        ("google openai", "open", dict(text="https://www.google.com/search?q=openai")),
+        ("search the web for best pizza", "open", dict(text="https://www.google.com/search?q=best+pizza")),
+        ("look up python docs", "open", dict(text="https://www.google.com/search?q=python+docs")),
         ("click", "click", dict(count=1, button="left")),
         ("double click", "click", dict(count=2)),
         ("double\tclick", "click", dict(count=2)),
@@ -105,10 +112,51 @@ def test_grammar_matches(text, kind, extra):
         "   ",
         "type",
         "open",
+        "screenshot the table",
     ],
 )
 def test_everything_else_goes_to_the_model(text):
     assert instant.match(text) is None
+
+
+def test_scroll_to_top_bottom_and_clipboard_shortcuts():
+    top = instant.match("scroll to top", platform="windows")
+    assert top == instant.Intent("press", keys=("control", "home"))
+    bottom = instant.match("go to bottom of the page", platform="macos")
+    assert bottom == instant.Intent("press", keys=("cmd", "down"))
+    assert instant.match("copy", platform="windows") == instant.Intent("press", keys=("control", "c"))
+    assert instant.match("Đ°", platform="windows") is None  # a non-ASCII word is never a command
+    assert instant.match("select all", platform="macos") == instant.Intent("press", keys=("cmd", "a"))
+
+
+def test_volume_commands_are_plain_key_presses():
+    down = instant.match("slow down the volume like 10%", platform="windows")
+    assert down == instant.Intent("volume", keys=("volumedown",), count=5)
+    assert instant.plan(down, 0, 0) == ["press volumedown"] * 5
+    up = instant.match("turn up the volume 10%", platform="macos")
+    assert instant.plan(up, 0, 0) == ["press volumeup"] * 2
+    assert instant.plan(instant.match("mute"), 0, 0) == ["press mute"]
+    assert instant.plan(instant.match("unmute the volume"), 0, 0) == ["press mute"]
+    assert instant.match("set the volume to 50%") is None  # absolute: model
+    assert instant.match("volume down 0%") is None
+    assert instant.match("volume down 150%") is None
+
+
+def test_spoken_questions_are_still_instant():
+    # Speech-to-text ends a spoken request with "?" and the user asks "Can you ...?"
+    assert instant.match("Can you slow down the volume like 10%?", platform="windows") == instant.Intent(
+        "volume", keys=("volumedown",), count=5
+    )
+    assert instant.match("Can you open Chrome?") == instant.Intent("open", text="Chrome")
+    assert instant.match("Can you set the volume to 50%?") is None  # absolute: the model
+
+
+def test_volume_keys_are_allowed_without_asking(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    gate = SafetyGate(platform="windows")
+    for key in ("volumedown", "volumeup", "mute"):
+        cmd = parse_line(f"press {key}", width=640, height=400)
+        assert asyncio.run(gate.check(cmd)).action == "allow", key
 
 
 @pytest.mark.parametrize("gap", [" \t\u00a0", " " * 600], ids=["mixed", "padded"])
@@ -134,6 +182,20 @@ def test_padded_requests_match_or_fall_through_promptly():
         assert instant.match(f"scroll down,{gap}please continue") is None
         elapsed.append(time.perf_counter() - start)
     assert min(elapsed) < 0.05, elapsed
+
+
+def test_open_a_note_uses_obsidian_quick_switcher():
+    win = instant.match("Open the variables note.", platform="windows", app="Obsidian")
+    assert win == instant.Intent("note", text="variables", keys=("control", "o"))
+    lines = instant.plan(win, 640, 400)
+    assert lines == ["press control+o", "wait 300", 'type "variables"', "wait 300", "press return"]
+    for line in lines:
+        assert isinstance(parse_line(line, width=640, height=400), Command)
+    mac = instant.match("open the Variables note", platform="macos", app="Obsidian")
+    assert mac == instant.Intent("note", text="Variables", keys=("cmd", "o"))
+    # Outside Obsidian it is not an app launch: the model plans it.
+    assert instant.match("open the variables note", app="Firefox") is None
+    assert instant.match("open my Rain  Notes") == instant.Intent("open", text="Rain  Notes")
 
 
 def test_again_and_a_little_more_only_within_15_s_of_a_scroll():
@@ -178,7 +240,7 @@ def test_a_page_is_most_of_the_frame_height_and_another_page_repeats_it():
 
 def test_plan_lines_parse_and_pass_through_the_gate():
     lines = []
-    for text in ["scroll down", "next tab", "zoom in", "press cmd+t", "type hi", "open Safari"]:
+    for text in ["scroll down", "next tab", "zoom in", "press cmd+t", "type hi", "open Safari", "take a screenshot"]:
         lines += instant.plan(instant.match(text, platform="macos"), 640, 400)
     assert lines == [
         "scroll 320 200 0 360",
@@ -187,6 +249,7 @@ def test_plan_lines_parse_and_pass_through_the_gate():
         "press cmd+t",
         'type "hi"',
         'open "Safari"',
+        "copy 0 0 640 400",
     ]
     for line in lines:
         assert isinstance(parse_line(line, width=640, height=400), Command)
@@ -472,6 +535,27 @@ def test_spoken_click_lands_at_the_pointer_from_push_to_talk(monkeypatch):
             assert c["line"] == "click 64 48" and c["mode"] == "dry-run"
             await ack(ws, c)
             await until(ws, "task.updated", title="click", state="done")
+
+    asyncio.run(run())
+
+
+def test_spoken_volume_question_runs_instant_without_a_model(monkeypatch):
+    """A voice request STT ends with "?" still matches the volume instant command."""
+    NoNetwork(monkeypatch)
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        async with client("drive", stt="fake:Can you slow down the volume like 10%?") as (ws, s):
+            await ws.send(HEADER.pack(2, 0, 1) + b"\x00\x10\x00\xf0" * (1200 * 35))  # 3.5 s of speech
+            await send(ws, "input.audio.end")
+            lines = []
+            for _ in range(5):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                lines.append(c["line"])
+                await ack(ws, c)
+            assert lines == ["press volumedown"] * 5
+            await until(ws, "task.updated", state="done")
+            await asyncio.wait_for(s.job, 1)
 
     asyncio.run(run())
 

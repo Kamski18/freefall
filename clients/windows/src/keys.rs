@@ -27,6 +27,18 @@ pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 pub const WHEEL_DELTA: i64 = 120;
 
+/// Wheel units for a count of scroll lines (positive up or left, as
+/// `PlannedEvent::Scroll`): a notch of `WHEEL_DELTA` is three lines
+/// (`LINES_PER_NOTCH`, Windows' default wheel scroll lines), so a line is 40
+/// units and the brain's 120 px notch is one Windows notch. None past the
+/// signed 16-bit range a wheel record or message carries.
+pub fn wheel_units(lines: i64) -> Option<i16> {
+    use freefall_client_core::plan::LINES_PER_NOTCH;
+    lines
+        .checked_mul(WHEEL_DELTA / LINES_PER_NOTCH)
+        .and_then(|units| i16::try_from(units).ok())
+}
+
 /// Left and right Shift, Ctrl, Alt and Windows keys: input must not start
 /// while the user holds one, or plain input would become a different
 /// shortcut. Side-specific codes, so a key the agent itself holds (left
@@ -67,6 +79,12 @@ const NAMED: &[(&str, u16)] = &[
     ("mute", 0xAD),
     ("volumedown", 0xAE),
     ("volumeup", 0xAF),
+    ("volume_down", 0xAE),
+    ("volume_up", 0xAF),
+    ("vol_down", 0xAE),
+    ("vol_up", 0xAF),
+    ("volume_mute", 0xAD),
+    ("mute_audio", 0xAD),
 ];
 
 const EXTENDED: &[&str] = &[
@@ -87,6 +105,12 @@ const EXTENDED: &[&str] = &[
     "mute",
     "volumedown",
     "volumeup",
+    "volume_down",
+    "volume_up",
+    "vol_down",
+    "vol_up",
+    "volume_mute",
+    "mute_audio",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,6 +385,36 @@ pub fn require_on_target(
 
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
+/// Pause between the steps of a pointer glide, in milliseconds: the pointer
+/// moves like a hand instead of jumping from one point to the next.
+pub const GLIDE_STEP_MS: u64 = 15;
+/// Pixels one glide step covers at most (and one step per 32 px of travel,
+/// at least two steps and at most [`GLIDE_MAX_STEPS`]).
+pub const GLIDE_STEP_PX: f64 = 32.0;
+pub const GLIDE_MAX_STEPS: usize = 16;
+
+/// Points a pointer move from `from` to `to` passes through: ease-out
+/// (quadratic: fast start, soft landing), ending exactly on `to`. A move
+/// under one pixel goes straight to `to`.
+pub fn glide(from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let dist = dx.hypot(dy);
+    if dist < 1.0 {
+        return vec![to];
+    }
+    let steps = (dist / GLIDE_STEP_PX).ceil().clamp(2.0, GLIDE_MAX_STEPS as f64) as usize;
+    (1..=steps)
+        .map(|i| {
+            if i == steps {
+                return to;
+            }
+            let t = i as f64 / steps as f64;
+            let ease = 1.0 - (1.0 - t) * (1.0 - t);
+            (from.0 + dx * ease, from.1 + dy * ease)
+        })
+        .collect()
+}
+
 /// SendInput batches split at sleeps. `send` returns how many records
 /// Windows accepted. `held` follows each event whose records all went out.
 /// When Windows cuts a batch short (UIPI, a secure desktop), it lets go of
@@ -379,12 +433,34 @@ pub fn drive(
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
+    drive_glide(events, None, screen, layout, held, send, sleep, pause)
+}
+
+/// [`drive`] with the pointer's current position `cursor` (global pixels).
+/// When it is known, every `MouseMove` is a smooth glide (`glide`): one
+/// SendInput record per step, [`GLIDE_STEP_MS`] apart through `sleep` (not
+/// `pause`: the pointer is moving, not typing, and the next command checks
+/// for a stop). Events around each move are their own batches, so a drag
+/// glides to the start, presses, glides to the end, releases. `cursor` None
+/// leaves moves in batches as before.
+#[allow(clippy::too_many_arguments)] // one parameter per side effect, so tests can pass fakes
+pub fn drive_glide(
+    events: &[PlannedEvent],
+    cursor: Option<(f64, f64)>,
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    held: &mut Held,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+    sleep: &mut dyn FnMut(u64),
+    pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
+) -> Result<(), String> {
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
         .map(|e| records_with(std::slice::from_ref(e), screen, layout))
         .collect::<Result<_, _>>()?;
+    let mut at = cursor;
     let mut i = 0;
     while i < events.len() {
         if let PlannedEvent::Sleep { ms } = events[i] {
@@ -401,8 +477,37 @@ pub fn drive(
             i += 1;
             continue;
         }
+        if let (Some(pos), PlannedEvent::MouseMove { x, y }) = (at, &events[i]) {
+            let to = (*x, *y);
+            let path = glide(pos, to);
+            let last = path.len() - 1;
+            for (k, p) in path.into_iter().enumerate() {
+                let records = records_with(&[PlannedEvent::MouseMove { x: p.0, y: p.1 }], screen, layout)?;
+                let sent = send(&records).min(records.len());
+                if sent < records.len() {
+                    let release = release_records(held, screen, layout);
+                    held.clear();
+                    if !release.is_empty() {
+                        send(&release);
+                    }
+                    return Err(
+                        "input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into(),
+                    );
+                }
+                if k < last {
+                    sleep(GLIDE_STEP_MS);
+                }
+            }
+            held.apply(&events[i]);
+            at = Some(to);
+            i += 1;
+            continue;
+        }
         let end = (i..events.len())
-            .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
+            .find(|&k| {
+                matches!(events[k], PlannedEvent::Sleep { .. })
+                    || (at.is_some() && matches!(events[k], PlannedEvent::MouseMove { .. }))
+            })
             .unwrap_or(events.len());
         let batch: Vec<Record> = per_event[i..end].iter().flatten().cloned().collect();
         let sent = if batch.is_empty() {
@@ -549,21 +654,21 @@ pub fn records_with(
                 flags: buttons(*button).1,
             }),
             PlannedEvent::Scroll { dx, dy } => {
-                // Positive wheel deltas scroll up or right; the value is a signed 16-bit count.
-                // Checked: a huge or i64::MIN distance must be refused, not overflow.
-                let reach = dx
-                    .checked_abs()
-                    .zip(dy.checked_abs())
-                    .and_then(|(a, b)| a.max(b).checked_mul(WHEEL_DELTA));
-                if !matches!(reach, Some(r) if r <= 32767) {
+                // Lines are positive up or left; positive wheel deltas scroll
+                // up or right, so the horizontal sign flips. Checked: a huge
+                // or i64::MIN distance is refused, never overflowed.
+                let (Some(up), Some(left)) = (wheel_units(*dy), wheel_units(*dx)) else {
                     return Err("scroll distance exceeds the Windows wheel range".into());
-                }
-                for (flags, lines) in [(MOUSEEVENTF_WHEEL, *dy), (MOUSEEVENTF_HWHEEL, -*dx)] {
-                    if lines != 0 {
+                };
+                for (flags, data) in [
+                    (MOUSEEVENTF_WHEEL, i32::from(up)),
+                    (MOUSEEVENTF_HWHEEL, -i32::from(left)),
+                ] {
+                    if data != 0 {
                         out.push(Record::Mouse {
                             dx: 0,
                             dy: 0,
-                            data: (lines * WHEEL_DELTA) as i32,
+                            data,
                             flags,
                         });
                     }
@@ -614,6 +719,8 @@ mod tests {
     fn named_letters_function_and_layout_keys() {
         assert_eq!(virtual_key("return").unwrap(), Vk::Code(0x0D));
         assert_eq!(virtual_key("cmd").unwrap(), Vk::Code(0x5B));
+        assert_eq!(virtual_key("volume_down").unwrap(), Vk::Code(0xAE));
+        assert!(is_extended("volume_down") && is_extended("volume_up"));
         assert_eq!(virtual_key("a").unwrap(), Vk::Code(0x41));
         assert_eq!(virtual_key("7").unwrap(), Vk::Code(0x37));
         assert_eq!(virtual_key("F12").unwrap(), Vk::Code(0x7B));
@@ -678,25 +785,26 @@ mod tests {
         );
         let r = records(&ev(PlannedEvent::Unicode { text: "é😀".into() }), screen).unwrap();
         assert_eq!(r.len(), 6, "one BMP unit plus a surrogate pair, down and up each");
-        let r = records(&ev(PlannedEvent::Scroll { dx: 1, dy: -2 }), screen).unwrap();
+        // Lines, positive up and left: 2 lines down, 1 line right.
+        let r = records(&ev(PlannedEvent::Scroll { dx: -1, dy: -2 }), screen).unwrap();
         assert_eq!(
             r,
             vec![
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -240,
+                    data: -80,
                     flags: MOUSEEVENTF_WHEEL
                 },
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -120,
+                    data: 40,
                     flags: MOUSEEVENTF_HWHEEL
                 },
             ]
         );
-        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 300 }), screen).is_err());
+        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 820 }), screen).is_err());
         for (dx, dy) in [(i64::MAX, 0), (0, i64::MIN), (i64::MIN, i64::MIN), (i64::MAX / 100, 1)] {
             assert!(
                 records(&ev(PlannedEvent::Scroll { dx, dy }), screen).is_err(),
@@ -704,7 +812,7 @@ mod tests {
             );
         }
         assert_eq!(
-            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 273 }), screen)
+            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 819 }), screen)
                 .unwrap()
                 .len(),
             1
@@ -814,6 +922,101 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn glide_starts_fast_lands_softly_and_ends_on_the_target() {
+        let to = (500.0, 300.0);
+        let path = glide((100.0, 100.0), to);
+        assert!((2..=GLIDE_MAX_STEPS).contains(&path.len()));
+        assert_eq!(path.last(), Some(&to), "ends exactly on the target");
+        let d: Vec<f64> = std::iter::once((100.0, 100.0))
+            .chain(path.iter().copied())
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
+            .collect();
+        assert!(
+            d[0] > d[d.len() - 1],
+            "ease-out: the first step is larger than the last"
+        );
+        assert!(d.iter().all(|s| *s > 0.0), "always moves forward");
+        // A tiny move is one jump; a long one is capped at the step limit.
+        assert_eq!(glide((10.0, 10.0), (10.4, 10.4)), vec![(10.4, 10.4)]);
+        assert_eq!(glide((0.0, 0.0), (5000.0, 0.0)).len(), GLIDE_MAX_STEPS);
+    }
+
+    #[test]
+    fn drive_glides_mouse_moves_and_batches_the_presses() {
+        // click: glide to the point, then down+up in one batch.
+        let mut held = Held::default();
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let mut slept: Vec<u64> = Vec::new();
+        drive_glide(
+            &[
+                PlannedEvent::MouseMove { x: 200.0, y: 100.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            Some((0.0, 0.0)),
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                b.len()
+            },
+            &mut |ms| slept.push(ms),
+            &mut |_, _| panic!("no typed text, so no typing pause"),
+        )
+        .unwrap();
+        let path = glide((0.0, 0.0), (200.0, 100.0));
+        assert_eq!(sent.len(), path.len() + 1, "one per glide step, then the click batch");
+        assert!(sent[..path.len()].iter().all(|b| b.len() == 1));
+        assert_eq!(
+            sent.last().unwrap(),
+            &records(
+                &[
+                    PlannedEvent::MouseDown { button: Button::Left },
+                    PlannedEvent::MouseUp { button: Button::Left },
+                ],
+                SCREEN
+            )
+            .unwrap()
+        );
+        assert_eq!(slept, vec![GLIDE_STEP_MS; path.len() - 1]);
+        assert!(held.is_empty(), "clicked and released");
+
+        // drag: glide, press, glide, release: the button ends on the target.
+        let mut held = Held::default();
+        let mut sent = 0usize;
+        let mut steps = 0usize;
+        drive_glide(
+            &[
+                PlannedEvent::MouseMove { x: 100.0, y: 100.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseMove { x: 300.0, y: 100.0 },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            Some((0.0, 0.0)),
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent += 1;
+                steps += (b.len() == 1 && matches!(b[0], Record::Mouse { flags, .. } if flags == 0xC001)) as usize;
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            glide((0.0, 0.0), (100.0, 100.0)).len() + glide((100.0, 100.0), (300.0, 100.0)).len()
+        );
+        assert_eq!(sent, steps + 2, "the press and the release are their own batches");
+        assert!(held.is_empty());
     }
 
     #[test]

@@ -6,11 +6,14 @@
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
     next tab | previous tab    -> press control+tab | press control+shift+tab
     zoom in | zoom out         -> press cmd+= | press cmd+-   (ctrl on Windows and Linux)
+    volume down [10%] | lower the volume by 10% | turn up the volume
+    mute | unmute              -> press volumedown (xN) | volumeup (xN) | mute
     find | open the find bar | go back | go forward | reload | new tab | undo
     (and Spanish: buscar en esta página, atrás, adelante, recargar, nueva pestaña, deshacer)
                                -> press cmd+f | cmd+[ | cmd+] | cmd+r | cmd+t | cmd+z
                                   (ctrl+f, alt+left, alt+right, ctrl+r, ctrl+t, ctrl+z off macOS)
                                   all but undo only in a known browser (is_browser)
+    open [the] <name> note    -> Obsidian Quick Switcher: ctrl/cmd+o, type <name>, enter
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
     type <text>                -> type "<text>"
@@ -31,6 +34,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from urllib.parse import quote_plus
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
@@ -71,7 +75,47 @@ _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
+_VOLUME = re.compile(
+    r"^(?:"
+    r"(?:turn\s+down|lower|decrease|reduce|drop|bring\s+down|slow\s+down|quiet\s+down)\s+"
+    r"(?:the\s+)?(?:volume|sound|audio)"
+    r"|(?:the\s+)?(?:volume|sound|audio)\s+(?:down|lower|quieter|softer)"
+    r"|turn\s+(?:the\s+)?(?:volume|sound|audio)\s+down"
+    r"|make\s+(?:it|(?:the\s+)?(?:volume|sound|audio))\s+(?:quieter|lower|softer)"
+    r"|(?:turn\s+up|raise|increase|boost|bump\s+up|crank\s+up|louder)\s+"
+    r"(?:the\s+)?(?:volume|sound|audio)"
+    r"|(?:the\s+)?(?:volume|sound|audio)\s+(?:up|louder|higher)"
+    r"|turn\s+(?:the\s+)?(?:volume|sound|audio)\s+up"
+    r"|make\s+(?:it|(?:the\s+)?(?:volume|sound|audio))\s+(?:louder|higher)"
+    r")(?:\s+(?:by\s+|like\s+|about\s+|around\s+|roughly\s+|some\s+)?(?P<pct>\d{1,3})\s*(?:%|percent|per\s+cent))?$",
+    re.I,
+)
+_VOLUME_UP = re.compile(r"\b(?:up|raise|increase|boost|bump|crank|louder|higher)\b", re.I)
+_MUTE = re.compile(
+    r"^(?:mute(?:\s+(?:the\s+|your\s+)?(?:volume|sound|audio))?"
+    r"|(?:turn|switch)\s+off\s+(?:the\s+)?(?:volume|sound|audio))$",
+    re.I,
+)
+_UNMUTE = re.compile(r"^(?:un-?mute(?:\s+(?:the\s+|your\s+)?(?:volume|sound|audio))?)$", re.I)
+# Percent of full volume one volume key press changes, by platform.
+_VOLUME_STEP = {"windows": 2.0, "macos": 6.25, "linux": 5.0}
+MAX_VOLUME_PRESSES = 50
+_NOTE = re.compile(r"^open\s+(?:the\s+|my\s+)?(.+?)\s+note$", re.I)
 _CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
+_SCREENSHOT = re.compile(
+    r"^(?:(?:take|capture|grab)\s+)?(?:a\s+)?(?:screenshot|capture|screen\s*grab)"
+    r"(?:\s+(?:of\s+)?(?:the\s+|my\s+|this\s+)?screen)?$"
+    r"|^screenshot\s+(?:the\s+|my\s+|this\s+)?screen$",
+    re.I,
+)
+_EDGE = re.compile(
+    r"^(?:scroll|go|jump)\s+to\s+(?:the\s+)?(top|bottom)(?:\s+of\s+(?:the\s+)?(?:page|screen))?$",
+    re.I,
+)
+_SEARCH = re.compile(
+    r"^(?:google|search\s+(?:the\s+)?web\s+for|search\s+google\s+for|look\s+up)\s+(.+)$",
+    re.I,
+)
 # Common app shortcuts, English and Spanish, by exact phrasing only: anything
 # longer ("find Jev on this page", "go back to the inbox") goes to the model.
 # Each is one key chord, so nothing is typed and no text field is involved.
@@ -88,7 +132,12 @@ _SHORTCUT_PHRASES = {
         r"|(?:recarga|recargar|actualiza|actualizar)(?:\s+(?:la|esta)\s+p[aá]gina)?"
     ),
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
+    "close_tab": r"close\s+(?:this\s+|the\s+|current\s+)?tab|cierra\s+(?:esta\s+|la\s+)?pesta[nñ]a",
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
+    "copy": r"copy(?:\s+(?:that|this|it))?",
+    "paste": r"paste",
+    "cut": r"cut(?:\s+(?:that|this|it))?",
+    "select_all": r"select\s+(?:all|everything)",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
 # These keys mean something else outside a browser: cmd+r is Run in Xcode and
@@ -96,7 +145,7 @@ _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SH
 # in Mail, cmd+f finds in the source, not on a page. They run locally only
 # when the app input goes to is a known browser; anywhere else (or when the
 # brain does not know the app) the phrase goes to the model. Undo is global.
-BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
+BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab", "close_tab"})
 # Browser app names as the clients report them (macOS localizedName, the
 # Windows and Linux target's name), lowercased, without ".exe".
 _BROWSER_NAMES = frozenset(
@@ -141,13 +190,30 @@ def is_browser(app: str | None) -> bool:
     return name in _BROWSER_NAMES or bool(_BROWSER_FAMILY.match(name))
 
 
+def is_obsidian(app: str | None) -> bool:
+    """True when `app` is the Obsidian app."""
+    if not isinstance(app, str):
+        return False
+    return re.sub(r"\.exe$", "", app.strip().lower()).strip() == "obsidian"
+
+
 def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
     mac = resolve_platform(platform) == "macos"
     if name == "back":
         return ("cmd", "[") if mac else ("alt", "left")
     if name == "forward":
         return ("cmd", "]") if mac else ("alt", "right")
-    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
+    key = {
+        "find": "f",
+        "reload": "r",
+        "new_tab": "t",
+        "close_tab": "w",
+        "undo": "z",
+        "copy": "c",
+        "paste": "v",
+        "cut": "x",
+        "select_all": "a",
+    }[name]
     return ("cmd" if mac else "control", key)
 
 
@@ -164,13 +230,13 @@ class InstantError(ValueError):
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # open | scroll | press | click | type | repeat
+    kind: str  # open | note | scroll | press | click | type | repeat | volume | screenshot
     text: str = ""  # open: the name; type: the text
     keys: tuple[str, ...] = ()
+    count: int = 1  # click: 2 = double; volume: key presses
     dx: int = 0
     dy: int = 0
     button: str = "left"
-    count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
 
@@ -214,10 +280,23 @@ def match(
         if quoted is not None or not any(c.isspace() for c in rest):
             if link := instant_link(quoted or rest):
                 return Intent("open", text=link)
-    s = request.replace("’", "'").rstrip(" .!").strip()
+    s = request.replace("’", "'").rstrip(" .!?").strip()
     if not s:
         return None
     low = s.lower()
+    if _SCREENSHOT.match(low):
+        return Intent("screenshot")
+    if m := _SEARCH.match(s):
+        query = m.group(1).strip()
+        if query and len(query) <= 120 and query.isprintable():
+            url = "https://www.google.com/search?q=" + quote_plus(query)
+            if len(url) <= MAX_LINK_CHARS:
+                return Intent("open", text=url)
+    if m := _EDGE.match(low):
+        mac = resolve_platform(platform) == "macos"
+        up = m.group(1) == "top"
+        keys = ("cmd", "up" if up else "down") if mac else ("control", "home" if up else "end")
+        return Intent("press", keys=keys)
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
     # ("press\tcmd+t"), which must not send the command to the model (#422).
@@ -252,6 +331,12 @@ def match(
         return Intent("type", text=body)
 
     if verb == "open" and rest:
+        m = _NOTE.match(s)
+        if m and is_obsidian(app):
+            title = m.group(1).strip()
+            if title and len(title) <= MAX_TYPE_CHARS and not _TASKY.search(title):
+                key = "cmd" if resolve_platform(platform) == "macos" else "control"
+                return Intent("note", text=title, keys=(key, "o"))
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
         name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
         name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
@@ -262,6 +347,7 @@ def match(
             or not _OPEN_NAME.match(name)
             or _ARTICLE.match(name)
             or _TASKY.search(name)
+            or re.fullmatch(r"the\s+.+\s+note", rest, flags=re.I)
             or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
         ):
             return None
@@ -313,6 +399,22 @@ def match(
         shortcut = "cmd" if resolve_platform(platform) == "macos" else "control"  # ctrl on Windows and Linux
         return Intent("press", keys=(shortcut, "=") if m.group(1) == "in" else (shortcut, "-"))
 
+    if _MUTE.match(low) or _UNMUTE.match(low):
+        return Intent("volume", keys=("mute",), count=1)
+
+    m = _VOLUME.match(low)
+    if m:
+        pct = m.group("pct")
+        count = 1
+        if pct is not None:
+            pct = int(pct)
+            if not 1 <= pct <= 100:
+                return None
+            step = _VOLUME_STEP.get(resolve_platform(platform), 5.0)
+            count = min(MAX_VOLUME_PRESSES, max(1, round(pct / step)))
+        key = "volumeup" if _VOLUME_UP.search(low) else "volumedown"
+        return Intent("volume", keys=(key,), count=count)
+
     if verb == "press" and rest:
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
         chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
@@ -356,6 +458,16 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     (the pointer then does not jump), else at the frame centre. A click
     needs the pointer.
     """
+    if intent.kind == "volume":
+        return ["press " + "+".join(intent.keys)] * intent.count
+    if intent.kind == "note":
+        return [
+            "press " + "+".join(intent.keys),
+            "wait 300",
+            "type " + quote(intent.text),
+            "wait 300",
+            "press return",
+        ]
     if width <= 0 or height <= 0:
         raise InstantError("no screen frame yet")
     if pointer is not None and not (0 <= pointer[0] < width and 0 <= pointer[1] < height):
@@ -371,6 +483,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":
         return ["press " + "+".join(intent.keys)]
+    if k == "screenshot":
+        return [f"copy 0 0 {width} {height}"]
     if k == "type":
         return ["type " + quote(intent.text)]
     if k == "open":

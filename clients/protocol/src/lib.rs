@@ -96,8 +96,10 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Capabilities this client skeleton implements. `live` and `voice.out` come later.
+/// `copy`: `copy X Y W H` screenshots (the Windows client puts the picture on
+/// the clipboard; the brain cuts it from the frame and sends it with the line).
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "copy"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -190,9 +192,19 @@ pub struct SessionCreate {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// false: the brain never asks for confirmation (the app that started it only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
+    /// The app that started the brain presents its owner token here; the brain
+    /// removes it before reading the rest (not a schema property, as on macOS).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Always-hearing wake mode: say this name to wake it (absent = off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -347,6 +359,16 @@ pub struct ElementRef {
     pub n: u32,
 }
 
+/// `copy X Y W H`: the picture the brain cut from the frame, as a base64 PNG.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Picture {
+    pub png: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct WireCommand {
     pub cmd_id: String,
@@ -361,6 +383,10 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
+    /// Only with a `copy` line: the region of the frame, cut by the brain,
+    /// for the client to put on the clipboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Picture>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -402,6 +428,9 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// "user" (typed, spoken, re-activated) or "model"; memory keeps only user tasks.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -415,6 +444,7 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveTranscript(brain::LiveTranscript),
     Other(String),
 }
 
@@ -443,6 +473,7 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

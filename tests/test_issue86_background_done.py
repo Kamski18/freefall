@@ -3,6 +3,7 @@
 side, open "Name" for the macOS app client, is in test_background_recovery.)"""
 
 import asyncio
+import sys
 
 from freefall.brain.loop import global_shortcut, same_app
 from freefall.commands import parse_line
@@ -50,7 +51,11 @@ def test_background_refusal_on_windows_does_not_suggest_open(monkeypatch):
     asyncio.run(brain.run("switch to Notepad"))
     ctx2 = provider.calls[1]["messages"][1].content
     refusal = next(line for line in ctx2.splitlines() if "refused: in Background mode" in line)
-    assert "open" not in refusal.split("refused:")[1]
+    if sys.platform == "win32":
+        # Windows runs `open` itself (launch_win), so suggesting it is right there.
+        assert 'open "App Name"' in refusal
+    else:
+        assert "open" not in refusal.split("refused:")[1]
 
 
 def test_background_refuses_spotlight_and_skips_the_rest_of_the_turn(monkeypatch):
@@ -102,6 +107,9 @@ def test_done_after_open_is_refused_while_another_app_is_in_front():
     )
     brain.cfg.dry_run = False
     brain.frontmost_app = lambda: "Safari"
+    # On a Windows host the real foreground title could name Chrome; pin it
+    # away so the test checks only the frontmost app, as on macOS.
+    brain.frontmost_title = lambda: None
     result = asyncio.run(brain.run("open Google Chrome"))
     assert result.status == "unverified" and result.verified_p == 0.0
     ctx2 = provider.calls[1]["messages"][1].content

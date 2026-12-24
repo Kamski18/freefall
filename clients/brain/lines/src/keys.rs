@@ -123,6 +123,12 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("pgdn", "pagedown"),
     ("page_up", "pageup"),
     ("page_down", "pagedown"),
+    ("volume_down", "volumedown"),
+    ("volume_up", "volumeup"),
+    ("vol_down", "volumedown"),
+    ("vol_up", "volumeup"),
+    ("volume_mute", "mute"),
+    ("mute_audio", "mute"),
     ("arrowleft", "left"),
     ("arrowright", "right"),
     ("arrowup", "up"),
@@ -247,6 +253,8 @@ mod tests {
     #[test]
     fn names_aliases_and_combos() {
         assert_eq!(normalize_key(" Ctrl ", false).as_deref(), Some("control"));
+        assert_eq!(normalize_key("volume_down", false).as_deref(), Some("volumedown"));
+        assert_eq!(normalize_key("volume_up", true).as_deref(), Some("volumeup"));
         assert_eq!(normalize_key("delete", true).as_deref(), Some("forwarddelete"));
         assert_eq!(normalize_key("delete", false).as_deref(), Some("delete"));
         assert_eq!(normalize_key("\u{212a}", false).as_deref(), Some("k"));

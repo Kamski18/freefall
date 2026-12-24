@@ -13,7 +13,7 @@ pub struct Bgra {
 
 /// Frames wider than this are scaled down before encoding (the brain refuses
 /// frames over 16 MP, and models see less detail than this anyway).
-pub const MAX_WIDTH: u32 = 1920;
+pub const MAX_WIDTH: u32 = 1280;
 
 /// Whether a captured frame's content size has pixels to read. Windows
 /// Graphics Capture sends 0x0 (or negative) sizes while a window is

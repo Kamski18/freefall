@@ -13,6 +13,8 @@ from uuid import uuid4
 
 import httpx
 
+from ..providers.base import ProviderError
+from .base import MalformedDecision
 from .structured import answers, levels, validate
 
 
@@ -60,7 +62,11 @@ class JevDecider:
         if not questions:
             return []
         validate(questions)
-        key = self.api_key or os.environ["OPENROUTER_API_KEY" if self.openrouter else "TYPESAFE_API_KEY"]
+        env = "OPENROUTER_API_KEY" if self.openrouter else "TYPESAFE_API_KEY"
+        key = (self.api_key or os.environ.get(env) or "").strip()
+        if not key:
+            service = "OpenRouter" if self.openrouter else "TypeSafe"
+            raise ProviderError(f"no {service} API key (set {env})")
         start = perf_counter()
         evidence = {"text": text, "context": state or {}}
         body = {"model": self.model, "state": evidence, "questions": systemone_questions(questions)}
@@ -96,7 +102,12 @@ class JevDecider:
                 headers=headers,
             )
             response.raise_for_status()
-            return systemone_answers(questions, response.json(), self.name, start)
+            try:
+                return systemone_answers(questions, response.json(), self.name, start)
+            except MalformedDecision:
+                raise
+            except ValueError as exc:
+                raise MalformedDecision(str(exc)) from None
 
 
 def create(model, config):

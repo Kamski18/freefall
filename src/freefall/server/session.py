@@ -15,12 +15,23 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import draw, instant
+from .. import draw, instant, smalltalk
 from ..app_notes import AppNotes
-from ..audio.local_speech import LocalSpeechError, is_local
+from ..audio.local_speech import LocalSpeechError, is_local, preload
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.utterance import (
+    clean_transcript,
+    heard_speech,
+    is_command,
+    is_no,
+    is_request,
+    is_snap,
+    is_stop,
+    is_yes,
+    wake_remainder,
+)
+from ..audio.vad import EnergyVAD, rms_dbfs
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
@@ -30,7 +41,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
-from ..providers import get_provider
+from ..providers import get_provider, planning_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
@@ -41,6 +52,7 @@ from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
+from .triggers import load_snap, parse_snap_rule, save_snap
 
 HEADER = struct.Struct(">BdI")
 ACTION_TIMES_KEPT = 200
@@ -49,6 +61,18 @@ GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
 WARM_VENDORS = {"chatgpt", "codex"}
+# Wake audio (24 kHz PCM16) kept to learn the room noise before the wake VAD
+# looks at the stream: 0.5 s of non-silent audio, at most the first 2 s in
+# all while the mic is still silent. A fan or hum above -45 dBFS otherwise
+# opens the VAD at once and holds it open until the utterance cap, so the
+# wake name waits a minute.
+WAKE_CAL_SAMPLES = 12_000
+WAKE_CAL_MAX_SAMPLES = 48_000
+# Live transcript in the app while someone is still talking: a best-effort
+# partial every PARTIAL_EVERY_S seconds, once the recording is long enough to
+# hold words. One at a time, so the final transcript is not queued behind many.
+PARTIAL_MIN_S = 2.0
+PARTIAL_EVERY_S = 1.5
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
@@ -264,6 +288,24 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        # Always-hearing wake mode (Windows app): kind-4 audio is cut into
+        # utterances by the VAD and transcribed. Speech runs only after the
+        # wake name is heard, until "stop" puts it back to waiting.
+        self.wake_name = ""
+        self.wake_vad = None
+        self.wake_cal = None  # room-noise calibration chunks, then None
+        self.wake_cal_levels = None  # dBFS of the non-silent calibration chunks
+        self.wake_cal_samples = 0  # non-silent calibration samples so far
+        self.wake_cal_total_samples = 0  # all calibration samples, silent included
+        self.wake_q = None
+        self.wake_worker = None
+        self.wake_awake = False
+        self.wake_confirm = None  # confirm_id waiting for a spoken yes/no
+        self.wake_snap_t = 0.0  # time of the last snap that fired
+        self.partial_task = None  # live transcript of speech still going on
+        self.partial_at = 0.0  # monotonic time of the last partial start
+        self.transcript_gen = 0  # bumped by a final: drops a late partial
+        self.wake_voiced_s = 0.0  # voiced seconds in the wake utterance open now
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -350,6 +392,8 @@ class Session:
     async def label(self, value):
         if value in ("Paused", "Listening"):
             self.held.clear()
+        if value == "Listening" and self.wake_awake:
+            value = "Awake"
         if value != self.status:
             self.status = value
             await self.emit("computer.label.updated", label=value)
@@ -424,6 +468,12 @@ class Session:
         self.platform = platform
         if data.get("app_notes") is False:
             self.app_notes = False
+        wake = data.get("wake_name")
+        if wake is not None and not (isinstance(wake, str) and len(wake) <= 64 and wake.isprintable()):
+            raise ValueError("invalid wake_name")
+        self.wake_name = " ".join(wake.split()) if isinstance(wake, str) else ""
+        if self.wake_name and is_local(self.cfg.stt):
+            preload(self.cfg.stt)  # load the on-device model now, not on the first "Jarvis"
         await self.emit(
             "session.created",
             session=self.id,
@@ -457,6 +507,12 @@ class Session:
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
+        if kind == 4:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            if self.wake_name:
+                self.feed_wake(payload)
+            return
         if kind == 2 and self.live is not None:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
@@ -533,6 +589,7 @@ class Session:
     def drop_audio(self):
         """Discard the push to talk recording so far, and its early transcription."""
         self.audio.clear()
+        self.transcript_gen += 1  # a partial of the dropped audio is not shown
         if self.early is not None:
             self.early.cancel()
             self.early = None
@@ -546,6 +603,225 @@ class Session:
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
+
+    def feed_partial(self, pcm, voiced_s=None):
+        """Best-effort live transcript of speech still going on. `pcm` is
+        bytes, or a function that makes them: it is only called when a partial
+        is due, so idle chunks cost nothing. Short commands never start one, so
+        the final transcript is not queued behind it."""
+        if self.partial_task is not None and not self.partial_task.done():
+            return
+        if voiced_s is not None and voiced_s < PARTIAL_MIN_S:
+            return
+        if time.monotonic() - self.partial_at < PARTIAL_EVERY_S:
+            return
+        data = pcm() if callable(pcm) else pcm
+        if len(data) < int(24000 * 2 * PARTIAL_MIN_S):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no loop (unit tests): no live partials
+        self.partial_at = time.monotonic()
+        self.partial_task = loop.create_task(self.partial_transcript(data, self.transcript_gen))
+
+    async def partial_transcript(self, pcm, gen):
+        try:
+            text = clean_transcript(await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000))
+        except Exception:
+            return  # partial is best effort; the final transcript reports errors
+        if text and gen == self.transcript_gen:
+            await self.emit("live.transcript", role="user", text=text, final=False)
+
+    async def emit_transcript(self, text):
+        """The final words of one spoken request; drops a partial still in flight."""
+        self.transcript_gen += 1
+        await self.emit("live.transcript", role="user", text=text, final=True)
+
+    def feed_wake(self, payload):
+        """Cut the always-on audio stream into utterances for the wake loop."""
+        if self.wake_vad is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return  # no loop (unit tests): nothing to schedule
+            # Long requests can run past 20 s with pauses: keep one utterance open longer.
+            self.wake_vad = EnergyVAD(rate=24000, max_utterance_s=60.0)
+            self.wake_cal = []
+            self.wake_cal_levels = []
+            self.wake_cal_samples = 0
+            self.wake_cal_total_samples = 0
+            self.wake_q = asyncio.Queue()
+            self.wake_worker = loop.create_task(self.wake_loop())
+        if self.wake_cal is not None:
+            self.wake_cal.append(payload)
+            samples = len(payload) // 2
+            self.wake_cal_total_samples += samples
+            db = rms_dbfs(payload)
+            # Digital silence while the mic starts says nothing about the room.
+            if db > -90.0:
+                self.wake_cal_levels.append(db)
+                self.wake_cal_samples += samples
+            if self.wake_cal_samples < WAKE_CAL_SAMPLES and self.wake_cal_total_samples < WAKE_CAL_MAX_SAMPLES:
+                return
+            # The quiet fifth of the first half second is the room, not speech.
+            levels = sorted(self.wake_cal_levels) or [-60.0]
+            self.wake_vad.noise_db = levels[len(levels) // 5]
+            chunks, self.wake_cal, self.wake_cal_levels = self.wake_cal, None, None
+        else:
+            chunks = (payload,)
+        for chunk in chunks:
+            # A snap is a short burst, not speech: do not feed it to the VAD.
+            if is_snap(chunk, 24000):
+                now = self.clock.now()
+                if self.wake_q is not None and now - self.wake_snap_t >= 1.0:
+                    self.wake_snap_t = now
+                    self.wake_q.put_nowait(None)
+                continue
+            # Waiting for the wake name: cap the utterance sooner so noise
+            # that holds the VAD open cannot delay "Jarvis" by a minute.
+            self.wake_vad.max_utterance_s = 60.0 if self.wake_awake else 20.0
+            db = rms_dbfs(chunk)
+            threshold = max(self.wake_vad.min_db, self.wake_vad.noise_db + self.wake_vad.margin_db)
+            for ev in self.wake_vad.feed(chunk, emit_speech=False):
+                if ev.kind == "start":
+                    self.wake_voiced_s = 0.0
+                elif ev.kind == "end":
+                    self.wake_voiced_s = 0.0
+                    self.transcript_gen += 1  # drop a partial still in flight
+                    if self.wake_q is not None:
+                        self.wake_q.put_nowait(ev.pcm)
+            if db > threshold:
+                self.wake_voiced_s += len(chunk) / 2 / 24000
+                # Only while speech is still going on and no final is queued:
+                # a partial started over closing silence or after the end
+                # event made the final transcript wait for it (one model, one lock).
+                if self.wake_q is None or self.wake_q.empty():
+                    self.feed_partial(self.wake_vad.utterance, self.wake_voiced_s)
+
+    async def wake_loop(self):
+        while True:
+            pcm = await self.wake_q.get()
+            try:
+                if pcm is None:
+                    await self.handle_snap()
+                else:
+                    await self.handle_wake(pcm)
+            except LocalSpeechError as exc:
+                # Speech-to-text on this PC cannot run: show why, once.
+                msg = str(exc)
+                if self.last_error != msg:
+                    self.last_error = msg
+                    await self.emit("error", code="audio", message=msg)
+            except asyncio.CancelledError:
+                raise
+            except MissingSTTKey as exc:
+                self.last_error = str(exc)
+                if self.status != "Error":
+                    await self.emit(
+                        "error",
+                        code="audio",
+                        message=f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or "
+                        "pick a speech model on this Mac in Settings > Voice. You can still type.",
+                    )
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+                log(f"wake: {self.last_error}")
+
+    async def handle_snap(self):
+        """A snap answers a pending confirmation, or runs the saved snap rule."""
+        if self.wake_confirm is not None:
+            key, self.wake_confirm = self.wake_confirm, None
+            self.resolve(key, True)
+            return
+        action = load_snap()
+        if not action or self.turn_busy():
+            return
+        try:
+            await self.start(action, user=True)
+        except ValueError as exc:
+            log(f"snap: {exc}")
+
+    async def handle_wake(self, pcm):
+        """One utterance from the always-on stream: wake name, request, or stop."""
+        if not heard_speech(pcm, 24000):
+            return
+        text = clean_transcript(await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000))
+        if not text:
+            return
+        await self.emit_transcript(text)
+        # A pending confirmation can be answered by voice before anything else.
+        if self.wake_confirm is not None:
+            if is_yes(text):
+                key, self.wake_confirm = self.wake_confirm, None
+                self.resolve(key, True)
+                return
+            if is_no(text):
+                key, self.wake_confirm = self.wake_confirm, None
+                self.resolve(key, False)
+                return
+            if is_stop(text):
+                key, self.wake_confirm = self.wake_confirm, None
+                self.resolve(key, False)
+                await self.stop()
+                self.wake_awake = False
+                await self.label("Listening")
+                return
+        if not self.wake_awake:
+            rest = wake_remainder(text, self.wake_name)
+            if rest is None:
+                # The wake name is optional for a clear command ("open Chrome").
+                if not is_command(text):
+                    return  # gibberish, another language or unclear: stay waiting
+                rest = text
+            # The wake name was heard: wake now, even when the words after it
+            # were misheard or are not a strict command verb. The rest is
+            # handled below: a task if it has words, else wait for the request.
+            self.wake_awake = True
+            await self.label("Listening")  # shows Awake while woken (label)
+            text = rest
+            if not text:
+                return
+            # A misheard single word after the name ("OpaCrow") stays awake but
+            # starts nothing; a natural request with several words does.
+            if not (
+                is_stop(text)
+                or parse_snap_rule(text)
+                or is_command(text)
+                or (is_request(text) and (len(text.split()) > 1 or "?" in text))
+            ):
+                return
+        elif (rest := wake_remainder(text, self.wake_name)) is not None:
+            text = rest
+            if not text:
+                return
+        if is_stop(text):
+            # Stop listening, but keep hearing for the wake name.
+            await self.stop()
+            self.wake_awake = False
+            await self.label("Listening")
+            return
+        rule = parse_snap_rule(text)
+        if rule:
+            try:
+                save_snap(rule)
+            except Exception as exc:
+                log(f"trigger save: {type(exc).__name__}: {exc}")
+                await self.emit("error", code="trigger", message="Could not save that rule.")
+                return
+            await self.emit(
+                "say", text=f"Saved. When you snap your fingers, I will try to {rule}. I still ask before sending."
+            )
+            return
+        # Awake: every real utterance is a request, questions and natural
+        # phrasing included ("what is the date today"). Noise-only tags were
+        # removed by clean_transcript, so nothing runs for those.
+        if not is_request(text):
+            return
+        # A new spoken request replaces a task that is still running or waiting.
+        if self.turn_busy():
+            await self.stop()
+        await self.start(text, user=True)
 
     async def listen(self, pcm, early=None):
         try:
@@ -566,6 +842,7 @@ class Session:
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
+            await self.emit_transcript(text)
             failure = "Speech recognized. Task did not start."
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
@@ -837,7 +1114,7 @@ class Session:
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=model or planning_provider(provider or cfg.provider, cfg, get_provider),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -866,6 +1143,9 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                # Screenshots: only a client that can put `copy`'s picture on
+                # the clipboard gets the line (Windows; macOS app always has it).
+                can_copy="copy" in self.capabilities and not self.local,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
@@ -939,6 +1219,11 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        # A scripted planner (fake:demo and friends) replays fixed clicks and
+        # keys without looking at the screen: never let them reach a real app
+        # (not even through an instant command or small talk).
+        if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
+            raise DryRunOnly()
         routine = None
         if user and key is None and provider is None:
             routine = routines.match(self.routines, text)
@@ -953,17 +1238,25 @@ class Session:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
+            if not isinstance(front, str) and self.platform == "windows":
+                # The brain is on this PC: read the foreground app locally for
+                # instant browser shortcuts without sending other app names.
+                from ..brain.loop import _windows_foreground
+
+                fg = _windows_foreground()
+                front = fg[0] if fg else None
             app = self.target_app or (front if isinstance(front, str) else None)
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
+            # Greetings, thanks and goodbyes: no model, no key, no screen.
+            # Only for the user: MCP and live-delegated tasks still plan.
+            reply = smalltalk.reply(text, self.wake_name) if user else None
+            if reply is not None:
+                return self.start_smalltalk(text, reply, user=user)
         self.require_key(provider or self.cfg.provider)
-        # A scripted planner (fake:demo and friends) replays fixed clicks and
-        # keys without looking at the screen: never let them reach a real app.
-        if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
-            raise DryRunOnly()
         previous = self.mode
         self.mode = mode or self.mode
         try:
@@ -1090,6 +1383,11 @@ class Session:
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
     }
+    # An instant scroll the app accepted, but the screen did not show it.
+    SCROLL_NOT_SEEN = {
+        "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
+        "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
+    }
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
@@ -1103,6 +1401,33 @@ class Session:
         self.current = t.id
         self.job = asyncio.create_task(self.run_instant(t, intent, decider))
         return self.describe(t)
+
+    def start_smalltalk(self, text, reply, user=False):
+        """Answer small talk locally: no model, no key, no screen frame."""
+        t = self.tasks.add(text, activate=True)
+        if user:
+            self.user_tasks.add(t.id)
+        if self.telemetry:
+            self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant="smalltalk")
+        self.stopped.discard(t.id)
+        self.current = t.id
+        self.job = asyncio.create_task(self.run_smalltalk(t, reply))
+        return self.describe(t)
+
+    async def run_smalltalk(self, t, reply):
+        try:
+            await self.publish_tasks()
+            await self.emit("say", text=reply)
+            self.tasks.note(reply, t.id)
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
+        except Exception as exc:
+            await self.task_crashed(t, exc)
+        self.tasks.done(t.id)
+        self.current = None
+        await self.publish_tasks()
+        await self.label("Listening")
 
     def pointer_px(self, frame):
         """The pointer sent with this request (push to talk), in `frame`
@@ -1126,9 +1451,22 @@ class Session:
                 b = self.brain(decider=decider, model=NoModel())
                 await self.publish_tasks()
                 await b.raw(lines)
-            failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                ran = not failed and len(b.timings) >= len(lines)
+                # A scroll the client accepted can still move nothing (the
+                # point is over a part that does not scroll, or the app
+                # ignores the event): it is done only when the screen shows it.
+                moved = True
+                if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
+                    moved = await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
-            if failed or len(b.timings) < len(lines):
+            if ran and moved is not True:
+                self.stopped.add(t.id)
+                status = "no_change" if moved is False else "unchecked"
+                why = self.SCROLL_NOT_SEEN[status]
+                self.tasks.note(why, t.id)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+            elif not ran:
                 self.stopped.add(t.id)
                 why = (
                     failed[0].extra.get("error")
@@ -1390,7 +1728,7 @@ class Session:
                 # Live `task stop` tool runs this and must finish it).
                 cancelled += self.live.cancel_tools()
             self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
+            for job in (self.transcription, self.partial_task, self.job):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)
@@ -1422,6 +1760,14 @@ class Session:
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
                 with suppress(asyncio.CancelledError):
                     await self.warming
+            if self.wake_worker is not None and not self.wake_worker.done():
+                self.wake_worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.wake_worker
+            if self.partial_task is not None and not self.partial_task.done():
+                self.partial_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.partial_task
             await self.stop(False)
 
     async def call(self, op, **args):

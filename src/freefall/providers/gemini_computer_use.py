@@ -19,7 +19,7 @@ from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .gemini import _drop_thinking_for_retry, default_thinking
+from .gemini import _ERROR_STATUS, _drop_thinking_for_retry, default_thinking
 
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -492,8 +492,17 @@ class GeminiComputerUseProvider:
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
                 ):
                     if "error" in event:
-                        status = event["error"].get("status") or event["error"].get("code") or "unknown"
-                        raise ProviderError(f"Gemini Computer Use error: {status}")
+                        raw = event["error"]
+                        err = raw if isinstance(raw, Mapping) else {}
+                        label = err.get("status") or err.get("code") or "unknown"
+                        label = label if isinstance(label, str) else str(label)
+                        code = err.get("code")
+                        status = (
+                            code
+                            if isinstance(code, int) and not isinstance(code, bool) and 100 <= code < 600
+                            else _ERROR_STATUS.get(label)
+                        )
+                        raise ProviderError(f"Gemini Computer Use error: {label}", status=status)
 
                     usage = event.get("usageMetadata")
                     if isinstance(usage, Mapping):
@@ -502,9 +511,23 @@ class GeminiComputerUseProvider:
                         if usage.get("candidatesTokenCount") is not None:
                             self.timing.output_tokens = usage.get("candidatesTokenCount")
 
-                    for cand in event.get("candidates", ()):
-                        parts = cand.get("content", {}).get("parts", ())
-                        for part in parts:
+                    candidates = event.get("candidates")
+                    if candidates is not None and not isinstance(candidates, list):
+                        raise ProviderError("Gemini Computer Use sent malformed candidates")
+                    for cand in candidates or []:
+                        if not isinstance(cand, Mapping):
+                            raise ProviderError("Gemini Computer Use sent a malformed candidate")
+                        if cand.get("finishReason") == "MAX_TOKENS":
+                            self.timing.truncated = True
+                        content = cand.get("content")
+                        if content is not None and not isinstance(content, Mapping):
+                            raise ProviderError("Gemini Computer Use sent malformed content")
+                        parts = (content or {}).get("parts")
+                        if parts is not None and not isinstance(parts, list):
+                            raise ProviderError("Gemini Computer Use sent malformed parts")
+                        for part in parts or []:
+                            if not isinstance(part, Mapping):
+                                raise ProviderError("Gemini Computer Use sent a malformed part")
                             if part.get("thought"):
                                 continue
                             fc = part.get("functionCall") or part.get("function_call")

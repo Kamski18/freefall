@@ -154,15 +154,20 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        s.wake_confirm = key  # spoken yes/no or a snap can answer this
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+                countdown_s=60,
+            )
+        finally:
+            if s.wake_confirm == key:
+                s.wake_confirm = None
         await s.label("Working")
         return approved is True
 
@@ -199,6 +204,7 @@ VENDOR_NAMES = {
     "gemini": "Gemini",
     "deepseek": "DeepSeek",
     "vercel": "Vercel AI Gateway",
+    "nvidia": "NVIDIA NIM",
     "typesafe": "Typesafe",
 }
 
@@ -252,6 +258,18 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
+        if cmd.verb == "open" and getattr(s, "platform", None) == "windows":
+            # Windows can open apps and folders itself (act/launch_win.py);
+            # the app clients cannot yet, so run the line here, in the brain.
+            # Links still go to the client.
+            text = cmd.args.get("text")
+            if isinstance(text, str) and not any(c in text for c in ":/\\"):
+                s.sent_cmd_id = s.cmd_id
+                self.live = s.mode != "dry-run"
+                res = await super().execute(cmd, frame)
+                if res.error is None:
+                    res.opened_app = text
+                return res
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
@@ -314,6 +332,8 @@ class WireSink(Executor):
         )
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
+        if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
+            result.opened_kind = observed["open"]
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
@@ -325,6 +345,9 @@ class WireSink(Executor):
 # them, so another turn is safe. A safety denial, a failed post or anything
 # unknown still stops the task, and so does every refusal in Drive mode, where
 # the real pointer and keyboard are in play.
+# What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
+OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
+
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",

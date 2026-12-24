@@ -6,7 +6,9 @@ from time import perf_counter
 import httpx
 
 from ..providers._http import client
+from ..providers.base import ProviderError
 from ..providers.openai_responses import image_part
+from .base import MalformedDecision
 from .structured import answers, levels, validate
 
 
@@ -40,7 +42,9 @@ class OpenAIDecisions:
             "input": [{"role": "user", "content": parts}],
             "questions": [question(q) for q in questions],
         }
-        key = self.api_key or os.environ["OPENAI_API_KEY"]
+        key = (self.api_key or os.environ.get("OPENAI_API_KEY") or "").strip()
+        if not key:
+            raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         # Pooled per base URL: risk, step_done and replan questions reuse one
         # warm TLS connection instead of a fresh handshake per call.
         response = await client(self.base_url).post(
@@ -50,7 +54,14 @@ class OpenAIDecisions:
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
         response.raise_for_status()
-        return answers(questions, response.json()["answers"], self.name, start)
+        try:
+            body = response.json()
+            rows = body.get("answers") if isinstance(body, dict) else None
+            return answers(questions, rows, self.name, start)
+        except MalformedDecision:
+            raise
+        except ValueError as exc:
+            raise MalformedDecision(str(exc)) from None
 
 
 def create(model, config):

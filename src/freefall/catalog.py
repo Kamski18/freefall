@@ -106,6 +106,9 @@ PARSERS: dict[str, Callable[[dict[str, Any]], Model | None]] = {"openrouter": _o
 
 
 def parse(vendor: str, body: Any) -> list[Model]:
+    parser = PARSERS.get(vendor)
+    if parser is None:
+        raise CatalogError(f"no public catalog for {vendor!r}; pick one of: {', '.join(CATALOG_VENDORS)}")
     data = body.get("data") if isinstance(body, dict) else None
     if not isinstance(data, list):
         raise CatalogError(f"{vendor} catalog: no model list in the answer")
@@ -114,8 +117,8 @@ def parse(vendor: str, body: Any) -> list[Model]:
         if not isinstance(entry, dict) or not entry.get("id"):
             continue
         try:
-            model = PARSERS[vendor](entry)
-        except (TypeError, ValueError):
+            model = parser(entry)
+        except (AttributeError, TypeError, ValueError):
             continue
         if model:
             out.append(model)

@@ -110,6 +110,8 @@ class VercelProvider(OpenAICompatibleProvider):
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
+                if choice.get("finish_reason") in ("length", "max_tokens"):
+                    self.timing.truncated = True
                 delta = choice.get("delta") or {}
                 text = delta.get("content")
                 if text:

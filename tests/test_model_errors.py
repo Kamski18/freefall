@@ -136,9 +136,15 @@ def run_failing(monkeypatch, provider_fails):
 def test_brain_names_the_model_when_its_call_fails(monkeypatch):
     result = run_failing(monkeypatch, provider_fails=True)
     assert result.status == "error" and result.failed_model == "fake:scripted"
-    assert result.error == "ConnectError: refused, key [redacted] (llm.example)"
+    assert result.error == (
+        "Check your connection or proxy, then try again. "
+        "(the model call failed after one retry: ConnectError: refused, key [redacted] (llm.example))"
+    )
     message = failure_message(result)
-    assert message == "Model call failed (fake:scripted): ConnectError: refused, key [redacted] (llm.example)"
+    assert message == (
+        "Model call failed (fake:scripted): Check your connection or proxy, then try again. "
+        "(the model call failed after one retry: ConnectError: refused, key [redacted] (llm.example))"
+    )
     assert "verification" not in message
 
 

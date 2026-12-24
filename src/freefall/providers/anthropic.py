@@ -8,6 +8,15 @@ from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
+_ERROR_STATUS = {
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "overloaded_error": 529,
+}
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -72,12 +81,27 @@ class AnthropicProvider:
                     self.timing.mark_token()
                     yield text
             elif kind == "message_start":
-                usage = ev.get("message", {}).get("usage", {})
-                self.timing.input_tokens = usage.get("input_tokens")
+                message = ev.get("message")
+                if message is not None and not isinstance(message, dict):
+                    raise ProviderError("Anthropic sent a malformed message_start")
+                usage = (message or {}).get("usage")
+                if isinstance(usage, dict):
+                    self.timing.input_tokens = usage.get("input_tokens")
             elif kind == "message_delta":
-                self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
+                delta = ev.get("delta")
+                if delta is not None and not isinstance(delta, dict):
+                    raise ProviderError("Anthropic sent a malformed message_delta")
+                if isinstance(delta, dict) and delta.get("stop_reason") == "max_tokens":
+                    self.timing.truncated = True
+                usage = ev.get("usage")
+                if isinstance(usage, dict):
+                    self.timing.output_tokens = usage.get("output_tokens")
             elif kind == "error":
-                raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
+                err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+                reason = err.get("type", "unknown")
+                if not isinstance(reason, str):
+                    reason = "unknown"
+                raise ProviderError(f"Anthropic error: {reason}", status=_ERROR_STATUS.get(reason))
             elif kind == "message_stop":
                 self.timing.mark_done()
                 return

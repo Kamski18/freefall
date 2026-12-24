@@ -180,6 +180,7 @@ class BenchFixture:
         d.rectangle(BUTTON, fill=(60, 120, 255))
         d.text((BUTTON[0] + 40, BUTTON[1] + 16), "Search", fill=(255, 255, 255))
         d.text((40, 220), self.result, fill=(0, 0, 0))
+        d.text((40, 260), f"Scroll offset {self.scrolled}", fill=(0, 0, 0))  # scrolling changes the screen
         if self.busy:  # a live banner (a video, a ticker): pixels change, the accessibility table does not
             d.rectangle(BANNER, fill=(30, 30, 40))
             d.rectangle((0, BANNER[1], (self.tick * 53) % W, BANNER[1] + 12), fill=(255, 170, 0))

@@ -177,6 +177,34 @@ impl Held {
     }
 }
 
+/// Points along a smooth ease-in-out glide from `from` to `to`, both ends
+/// included. `copy` uses it to move the pointer across the copied region.
+pub fn glide(from: (f64, f64), to: (f64, f64), steps: usize) -> Vec<(f64, f64)> {
+    let n = steps.max(1) as f64;
+    (0..=steps.max(1))
+        .map(|i| {
+            let t = i as f64 / n;
+            let e = t * t * (3.0 - 2.0 * t);
+            (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e)
+        })
+        .collect()
+}
+
+/// Screenshot pixels per scroll line: the macOS client's
+/// `EventPlan.scrollPxPerLine` and the Python planner's `SCROLL_PX_PER_LINE`.
+pub const SCROLL_PX_PER_LINE: i64 = 40;
+/// Lines per wheel notch (detent): the brain's `NOTCH_PX` of 120 px is three
+/// lines of 40 px, and Windows and the X11 toolkits scroll three lines a notch.
+pub const LINES_PER_NOTCH: i64 = 3;
+
+/// Wheel lines for a scroll of `pixels` screenshot pixels, the planners' rule:
+/// `-round(pixels / 40)` with Python's half-to-even rounding, and one line the
+/// right way for any small non-zero distance. Positive lines move up or left.
+pub fn scroll_lines(pixels: i64) -> i64 {
+    let lines = (pixels as f64 / SCROLL_PX_PER_LINE as f64).round_ties_even() as i64;
+    if lines == 0 { -pixels.signum() } else { -lines }
+}
+
 /// Events for a pixel line. Element lines go through accessibility instead.
 pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;
@@ -192,7 +220,13 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
             at(*x2, *y2)?,
             MouseUp { button: Button::Left },
         ],
-        Line::Scroll { x, y, dx, dy } => vec![at(*x, *y)?, Scroll { dx: *dx, dy: *dy }],
+        Line::Scroll { x, y, dx, dy } => vec![
+            at(*x, *y)?,
+            Scroll {
+                dx: scroll_lines(*dx),
+                dy: scroll_lines(*dy),
+            },
+        ],
         Line::Type { text } => vec![Unicode { text: text.clone() }],
         Line::Press { keys } => keys
             .iter()
@@ -214,6 +248,7 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         | Line::TypeElement { .. }
         | Line::FocusElement { .. }
         | Line::Open { .. }
+        | Line::Copy { .. }
         | Line::NoInput { .. } => vec![],
     })
 }
@@ -234,6 +269,19 @@ mod tests {
         assert_eq!(MAP.to_global(1279, 799).unwrap(), (739.75, 449.75));
         assert!(MAP.to_global(1280, 0).is_err());
         assert!(MAP.to_global(-1, 0).is_err());
+    }
+
+    #[test]
+    fn glide_moves_smoothly_from_one_point_to_the_other() {
+        let path = glide((10.0, 20.0), (110.0, 220.0), 20);
+        assert_eq!(path.len(), 21);
+        assert_eq!(path[0], (10.0, 20.0));
+        assert_eq!(*path.last().unwrap(), (110.0, 220.0));
+        let xs: Vec<f64> = path.iter().map(|p| p.0).collect();
+        assert!(xs.windows(2).all(|w| w[1] >= w[0]));
+        // Eases in and out: the first step is shorter than a middle step.
+        assert!(xs[1] - xs[0] < xs[11] - xs[10]);
+        assert!(xs[1] - xs[0] > 0.0);
     }
 
     #[test]
@@ -281,6 +329,14 @@ mod tests {
         let typed = plan(&parse(r#"type "secret words""#).unwrap(), &MAP).unwrap();
         assert_eq!(typed[0].to_string(), "unicode 12 chars");
         assert!(plan(&parse("click 5000 5").unwrap(), &MAP).is_err());
+    }
+
+    #[test]
+    fn scroll_pixels_become_lines() {
+        let up = plan(&parse("scroll 10 10 0 -360").unwrap(), &MAP).unwrap();
+        assert_eq!(up[1], PlannedEvent::Scroll { dx: 0, dy: 9 });
+        let down = plan(&parse("scroll 10 10 0 360").unwrap(), &MAP).unwrap();
+        assert_eq!(down[1], PlannedEvent::Scroll { dx: 0, dy: -9 });
     }
 
     #[test]

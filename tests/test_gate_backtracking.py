@@ -129,4 +129,5 @@ def test_every_deny_pattern_stays_linear_on_adversarial_repeats():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")  # units include non-ASCII; Windows pipes default to cp1252
     _sweep(lambda line: print(line, flush=True))

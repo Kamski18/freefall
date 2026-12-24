@@ -40,6 +40,58 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
     }
 
 
+_OPTIONAL_FIELDS = (
+    "stream_options",
+    "reasoning",
+    "thinking",
+    "reasoning_effort",
+    "keep_alive",
+    "think",
+    "temperature",
+)
+
+
+def _drop_rejected_field(payload: dict, exc: ProviderError) -> bool:
+    """On an HTTP 400 before any text, drop or rename one optional field the
+    server complained about, so strict compatible servers still answer."""
+    if exc.status != 400:
+        return False
+    message = str(exc).lower()
+    if "max_completion_tokens" in message and "max_completion_tokens" in payload:
+        value = payload.pop("max_completion_tokens")
+        payload.setdefault("max_tokens", min(value, 4096) if isinstance(value, int) else 4096)
+        return True
+    if "max_tokens" in message and "max_tokens" in payload:
+        value = payload["max_tokens"]
+        if "max_completion_tokens" in message or any(
+            word in message for word in ("unsupported", "not supported", "unknown field", "unrecognized")
+        ):
+            payload.pop("max_tokens")
+            payload.setdefault("max_completion_tokens", value)
+            return True
+        if any(word in message for word in ("too large", "too long", "exceed", "maximum", "max length")):
+            capped = min(value, 4096) if isinstance(value, int) else 4096
+            if capped != value:
+                payload["max_tokens"] = capped
+                return True
+            return False
+    for field in _OPTIONAL_FIELDS:
+        if field in message and field in payload:
+            payload.pop(field)
+            return True
+    if any(
+        word in message
+        for word in ("unsupported", "unknown", "unrecognized", "not supported", "unexpected", "extra", "not permitted")
+    ):
+        removed = False
+        for field in _OPTIONAL_FIELDS:
+            if field in payload:
+                payload.pop(field)
+                removed = True
+        return removed
+    return False
+
+
 class OpenAICompatibleProvider:
     supports_images = True
     supports_audio_in = False
@@ -53,6 +105,7 @@ class OpenAICompatibleProvider:
         vendor: str | None = None,
         think_off: bool = False,
         reasoning_effort: str = "",
+        keep_loaded: bool = False,
     ):
         if vendor:
             self.vendor = vendor
@@ -62,6 +115,7 @@ class OpenAICompatibleProvider:
         # Config reasoning_effort, only from create() below: the OpenRouter,
         # DeepSeek and Vercel subclasses build their own and never send it.
         self.reasoning_effort = reasoning_effort.strip()
+        self.keep_loaded = keep_loaded
         self.model = model
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
@@ -81,6 +135,8 @@ class OpenAICompatibleProvider:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
+        if self.keep_loaded:
+            p["keep_alive"] = -1  # keep the local model in memory: no cold reload on the next request
         return p
 
     async def stream(
@@ -94,26 +150,50 @@ class OpenAICompatibleProvider:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming()
-        async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
-            headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
-            timing=self.timing,
-            base_url=self.base_url,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
-            for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+        payload = self.payload(messages, images, max_tokens)
+        yielded = False
+        while True:
+            try:
+                async for ev in sse_json(
+                    f"{self.base_url}/chat/completions",
+                    headers=self.headers(),
+                    payload=payload,
+                    timing=self.timing,
+                    base_url=self.base_url,
+                ):
+                    if "error" in ev:
+                        err = ev["error"]
+                        msg = err.get("message", "") if isinstance(err, dict) else err
+                        msg = msg if isinstance(msg, str) else str(msg)
+                        raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                    choices = ev.get("choices")
+                    if choices is not None and not isinstance(choices, list):
+                        raise ProviderError(f"{self.vendor} sent malformed choices")
+                    for choice in choices or []:
+                        if not isinstance(choice, dict):
+                            raise ProviderError(f"{self.vendor} sent a malformed choice")
+                        if choice.get("finish_reason") in ("length", "max_tokens"):
+                            self.timing.truncated = True
+                        delta = choice.get("delta")
+                        if delta is not None and not isinstance(delta, dict):
+                            raise ProviderError(f"{self.vendor} sent a malformed delta")
+                        text = (delta or {}).get("content")
+                        if text is not None and not isinstance(text, str):
+                            raise ProviderError(f"{self.vendor} sent malformed content")
+                        if text:
+                            self.timing.mark_token()
+                            yielded = True
+                            yield text
+                    usage = ev.get("usage")
+                    if isinstance(usage, dict):
+                        self.timing.input_tokens = usage.get("prompt_tokens")
+                        self.timing.output_tokens = usage.get("completion_tokens")
+            except ProviderError as exc:
+                if not yielded and _drop_rejected_field(payload, exc):
+                    self.timing = StreamTiming()
+                    continue
+                raise
+            break
         self.timing.mark_done()
 
 
@@ -131,12 +211,17 @@ def is_ollama(vendor: str, base_url: str) -> bool:
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     base_url = config.base_url(vendor)
-    think_off = is_ollama(vendor, base_url) and not config.ollama_think(model)
+    ollama = is_ollama(vendor, base_url)
+    think_off = ollama and not config.ollama_think(model)
+    # NIM's Nemotron reasoning delays the first command line; off unless the
+    # user explicitly chose an effort, like Ollama above.
+    reasoning_effort = config.reasoning_effort or ("none" if vendor == "nvidia" else "")
     return OpenAICompatibleProvider(
         model,
         config.api_key(key_vendor),
         base_url,
         vendor=vendor,
         think_off=think_off,
-        reasoning_effort=config.reasoning_effort,
+        reasoning_effort=reasoning_effort,
+        keep_loaded=ollama,
     )

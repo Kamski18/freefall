@@ -204,8 +204,29 @@ def ws_logger() -> logging.Logger:
     return log
 
 
+async def warm_connections(cfg) -> None:
+    """Open the pooled HTTP connections for the planner and speech endpoints at
+    startup, so the first request does not pay DNS, TCP and TLS setup."""
+    from ..config import split_spec
+    from ..providers._http import client
+
+    for spec in (cfg.provider, getattr(cfg, "stt", "")):
+        try:
+            vendor = split_spec(spec)[0]
+            base = cfg.base_url_unchecked(vendor)
+        except Exception:
+            continue
+        if not base.startswith(("http://", "https://")):
+            continue
+        try:
+            await client(base).get(f"{base}/models", timeout=5.0)
+        except Exception:
+            pass
+
+
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
+    asyncio.create_task(warm_connections(cfg))
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":

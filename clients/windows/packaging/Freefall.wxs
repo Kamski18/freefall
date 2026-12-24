@@ -4,9 +4,11 @@
   Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
   files and passes the three variables below.
   Per-machine install into Program Files; bin\ goes on PATH. A Start menu
-  entry "Freefall" runs freefall.cmd, which starts the brain and asks for
-  tasks. The installer shows the license, progress, and a last page that says
-  where Freefall went and how to start it. Apps and features lists it.
+  entry "Freefall" runs bin\freefall-windows-app.exe, the native window with
+  the panel and the Drop companion; it starts the bundled brain itself.
+  freefall.cmd stays on PATH as the command-line launcher. The installer
+  shows the license, progress, and a last page that says where Freefall went
+  and how to start it. Apps and features lists it.
 
   Built on the public msi job, which also installs it, checks the Start menu
   entry and the Apps and features entry, and removes it (check-msi.ps1).
@@ -26,8 +28,8 @@
     <!-- Apps and features: links. No Modify button (there is one feature):
          WixUI_Minimal below sets ARPNOMODIFY itself, and setting it here too
          fails the build (WIX0091, duplicate property). -->
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/walidboulanouar/freefall" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/walidboulanouar/freefall/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Kamski18/freefall" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Kamski18/freefall/issues" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Freefall" />
@@ -50,8 +52,8 @@
       <Component Id="StartMenuEntry" Guid="3F6C1B7A-9D2E-4E51-A8C4-6B0F2D9E7C13">
         <Shortcut Id="FreefallStart"
                   Name="Freefall"
-                  Description="Start the Freefall brain and give it tasks"
-                  Target="[INSTALLFOLDER]freefall.cmd"
+                  Description="Freefall: talk or type, it clicks"
+                  Target="[INSTALLFOLDER]bin\freefall-windows-app.exe"
                   WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
       </Component>

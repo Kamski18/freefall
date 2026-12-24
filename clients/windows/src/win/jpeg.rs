@@ -5,8 +5,8 @@ use std::mem::ManuallyDrop;
 
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, IWICBitmapFrameEncode,
-    IWICImagingFactory, WICBitmapEncoderNoCache,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR,
+    IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
@@ -35,6 +35,15 @@ impl Jpeg {
     }
 
     pub fn encode(&self, img: &Bgra) -> Result<Vec<u8>, String> {
+        self.encode_as(img, &GUID_ContainerFormatJpeg, Some(QUALITY), &[0xFF, 0xD8])
+    }
+
+    /// Lossless PNG for `copy`: the full-resolution screenshot.
+    pub fn encode_png(&self, img: &Bgra) -> Result<Vec<u8>, String> {
+        self.encode_as(img, &GUID_ContainerFormatPng, None, &[0x89, 0x50, 0x4E, 0x47])
+    }
+
+    fn encode_as(&self, img: &Bgra, container: &GUID, quality: Option<f32>, magic: &[u8]) -> Result<Vec<u8>, String> {
         let (stride, rows) = to_bgr24(img);
         // SAFETY: every pointer below is valid for its call; COM objects are
         // released when they drop.
@@ -42,7 +51,7 @@ impl Jpeg {
             let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(err("stream"))?;
             let encoder = self
                 .factory
-                .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+                .CreateEncoder(container, std::ptr::null())
                 .map_err(err("encoder"))?;
             encoder
                 .Initialize(&stream, WICBitmapEncoderNoCache)
@@ -51,7 +60,7 @@ impl Jpeg {
             let mut props: Option<IPropertyBag2> = None;
             encoder.CreateNewFrame(&mut frame, &mut props).map_err(err("frame"))?;
             let frame = frame.ok_or("jpeg: no frame")?;
-            if let Some(props) = &props {
+            if let (Some(props), Some(quality)) = (&props, quality) {
                 let name = w!("ImageQuality");
                 let bag = PROPBAG2 {
                     pstrName: PWSTR(name.as_ptr() as *mut u16),
@@ -61,7 +70,7 @@ impl Jpeg {
                     Anonymous: VARIANT_0 {
                         Anonymous: ManuallyDrop::new(VARIANT_0_0 {
                             vt: VT_R4,
-                            Anonymous: VARIANT_0_0_0 { fltVal: QUALITY },
+                            Anonymous: VARIANT_0_0_0 { fltVal: quality },
                             ..Default::default()
                         }),
                     },
@@ -90,8 +99,8 @@ impl Jpeg {
                 .ok()
                 .map_err(err("read"))?;
             out.truncate(read as usize);
-            if out.len() < 4 || out[..2] != [0xFF, 0xD8] {
-                return Err("jpeg: encoder wrote no JPEG".into());
+            if out.len() < 4 || !out.starts_with(magic) {
+                return Err("jpeg: encoder wrote no image".into());
             }
             Ok(out)
         }

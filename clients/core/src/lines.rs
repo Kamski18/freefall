@@ -6,7 +6,8 @@
 //! drag X1 Y1 X2 Y2    scroll X Y DX DY                       type "text"
 //! press KEY[+KEY]     hold KEY | release KEY                 wait MS
 //! press #N            type #N "text"                         focus #N
-//! open "App or folder"
+//! open "App or folder"   copy X Y W H          (screenshot region,
+//!                                               brain sends the PNG)
 //! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
 //! ```
 //!
@@ -81,6 +82,16 @@ pub enum Line {
     FocusElement {
         n: u32,
     },
+    /// `copy X Y W H`: the brain cut that region of the frame it looked at
+    /// and sent the picture with the line; the input backend puts it on the
+    /// clipboard. Posts no input events, but it changes the clipboard, so the
+    /// mode gate applies.
+    Copy {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+    },
     /// Open or bring forward an app, or open a folder, by name. Posts no input
     /// events, but it acts.
     Open {
@@ -95,6 +106,8 @@ pub enum Line {
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
 pub const MAX_OPEN_CHARS: usize = 200;
+/// `copy X Y W H`: smaller than this is a slip, not a picture.
+pub const MIN_COPY_PX: i64 = 8;
 
 impl Line {
     pub fn is_element(&self) -> bool {
@@ -325,6 +338,18 @@ pub fn parse(line: &str) -> Result<Line, String> {
             ms if (0..=MAX_WAIT_MS as i64).contains(&ms) => Line::Wait { ms: ms as u64 },
             _ => return Err("wait out of range".into()),
         },
+        "copy" => {
+            let (x, y, w, h) = (
+                int(toks.next())?,
+                int(toks.next())?,
+                int(toks.next())?,
+                int(toks.next())?,
+            );
+            if w < MIN_COPY_PX || h < MIN_COPY_PX {
+                return Err(format!("copy needs W and H of at least {MIN_COPY_PX}"));
+            }
+            Line::Copy { x, y, w, h }
+        }
         "open" => {
             let target = unquote(quoted)?;
             if target.trim().is_empty()
@@ -461,6 +486,30 @@ mod tests {
             (r#"type "a" b"#, r#""a" b"#),
         ] {
             assert_eq!(parse(line).unwrap(), Line::Type { text: text.into() }, "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_copy() {
+        let copy = parse("copy 10 20 300 200").unwrap();
+        assert_eq!(
+            copy,
+            Line::Copy {
+                x: 10,
+                y: 20,
+                w: 300,
+                h: 200
+            }
+        );
+        assert!(copy.posts_input(), "copy acts, so the mode gate applies");
+        for bad in [
+            "copy",
+            "copy 1 2 3",
+            "copy 1 2 7 100",
+            "copy 1 2 100 7",
+            "copy 1 2 3 4 x",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

@@ -73,7 +73,8 @@ class EnergyVAD:
         self._total_samples += samples
         db = rms_dbfs(pcm)
         voiced = db > max(self.min_db, self.noise_db + self.margin_db)
-        if not voiced and not self._active:
+        if not voiced and not self._active and db > -90.0:
+            # Digital silence (a muted or starting mic) says nothing about the room.
             self.noise_db = 0.95 * self.noise_db + 0.05 * db
         out: list[VADEvent] = []
         if not self._active:

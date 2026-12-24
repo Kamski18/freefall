@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use freefall_client_core::backend::Input;
-use freefall_client_core::plan::{Held, PlannedEvent};
+use freefall_client_core::plan::{self, Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::{monitor, probe};
+use super::{clipboard, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
@@ -81,6 +81,22 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
+/// Mute, volume down and volume up are system hotkeys, not window keys: a
+/// posted message reaches no system handler, so they go through SendInput in
+/// background mode too (the pointer does not move).
+const SYSTEM_VKS: [u16; 3] = [0xAD, 0xAE, 0xAF];
+
+fn system_key(vk: u16, msg: u32) -> Result<(), String> {
+    let mut flags = keys::KEYEVENTF_EXTENDEDKEY;
+    if msg == background::WM_KEYUP {
+        flags |= keys::KEYEVENTF_KEYUP;
+    }
+    if send(&[keys::Record::Key { vk, scan: 0, flags }]) < 1 {
+        return Err("input: Windows blocked a volume key (UIPI or a secure desktop)".into());
+    }
+    Ok(())
+}
+
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
@@ -120,6 +136,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     background::point_lparam(screen.x, screen.y),
                 )?;
             }
+            Msg::Key { msg, vk } if SYSTEM_VKS.contains(&vk) => system_key(vk, msg)?,
             Msg::Key { msg, vk } => {
                 let h = match focus {
                     Some(h) => h,
@@ -298,6 +315,50 @@ impl Input for WinInput {
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_with(keys::let_go_records)
+    }
+
+    fn copy_image(&mut self, png_b64: &str) -> Result<&'static str, String> {
+        clipboard::put_png(png_b64)
+    }
+
+    fn can_copy(&self) -> bool {
+        true
+    }
+
+    /// Smooth pointer glide across the copied region, like a selection. A
+    /// blocked move just stops the glide; it never fails the copy.
+    fn glide(&mut self, from: (f64, f64), to: (f64, f64)) {
+        const STEPS: usize = 40;
+        const STEP_MS: u64 = 12;
+        let (screen, _) = screen_and_layout();
+        let flags = keys::MOUSEEVENTF_MOVE | keys::MOUSEEVENTF_ABSOLUTE | keys::MOUSEEVENTF_VIRTUALDESK;
+        // Screen edges are one pixel inside the addressable desktop.
+        let clamp = |v: f64, origin: i32, size: i32| v.clamp(origin as f64, (origin + size - 1).max(origin) as f64);
+        // The outline grows with the pointer, like a Snipping Tool drag.
+        let outline = super::selection::Selection::start(from);
+        for (i, (x, y)) in plan::glide(from, to, STEPS).into_iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(STEP_MS));
+            }
+            if let Some(s) = &outline {
+                s.grow((x, y));
+            }
+            let (cx, cy) = (clamp(x, screen[0], screen[2]), clamp(y, screen[1], screen[3]));
+            let (Ok(dx), Ok(dy)) = (
+                keys::absolute(cx, screen[0], screen[2]),
+                keys::absolute(cy, screen[1], screen[3]),
+            ) else {
+                return;
+            };
+            if send(&[keys::Record::Mouse { dx, dy, data: 0, flags }]) < 1 {
+                return;
+            }
+        }
+        // Hold the finished box for a beat so the selection reads clearly.
+        if let Some(s) = &outline {
+            s.grow(to);
+            std::thread::sleep(Duration::from_millis(350));
+        }
     }
 }
 

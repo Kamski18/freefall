@@ -191,12 +191,8 @@ impl Stream {
                         self.size = content;
                     }
                     self.last = Some(img?);
+                    fresh = true;
                 }
-<<<<<<< HEAD
-                self.last = Some(img?);
-                fresh = true;
-=======
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
             }
             if self.last.is_some() || Instant::now() >= deadline {
                 break;
@@ -254,6 +250,9 @@ fn monitors() -> Vec<Monitor> {
         .collect()
 }
 
+/// Each private-mode window's bounds as last composited: (HWND, rect, visible part).
+type PrivateLayout = Vec<(isize, [f64; 4], [f64; 4])>;
+
 pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,
@@ -266,7 +265,7 @@ pub struct WinCapture {
     last_sent: Option<Instant>,
     /// Private mode: the windows composited last time (a move or resize of
     /// the target's window changes the frame even if its pixels did not).
-    last_private: Option<Vec<(isize, [f64; 4], [f64; 4])>>,
+    last_private: Option<PrivateLayout>,
 }
 
 impl WinCapture {
@@ -293,9 +292,6 @@ impl WinCapture {
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(err("interop"))
     }
 
-<<<<<<< HEAD
-    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4], bool), String> {
-=======
     /// Re-enumerate monitors and drop streams whose layout moved (#748).
     /// The session calls this at the top of every capture cycle, so
     /// bounds, the display list and the frame crop can never disagree
@@ -314,9 +310,8 @@ impl WinCapture {
         self.monitors = fresh;
     }
 
-    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
+    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4], bool), String> {
         self.refresh_layout();
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -400,7 +395,26 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
-        let (img, owner, fresh) = if let Some(keep) = &plan.keep {
+        let (img, owner, fresh) = self.native(display, plan)?;
+        // Unchanged screen: skip the encode and the send until the heartbeat.
+        if !fresh && self.last_sent.is_some_and(|t| t.elapsed() < HEARTBEAT) {
+            return Ok(None);
+        }
+        self.last_sent = Some(Instant::now());
+        self.encode(img, owner).map(Some)
+    }
+
+    fn still(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Vec<u8>>, String> {
+        let (img, _, _) = self.native(display, plan)?;
+        self.jpeg.encode_png(&img).map(Some)
+    }
+}
+
+impl WinCapture {
+    /// The full-resolution pixels of `plan` (same privacy rules as `grab`),
+    /// before downscaling and JPEG encoding.
+    fn native(&mut self, display: u32, plan: &CapturePlan) -> Result<(Bgra, Option<TargetBinding>, bool), String> {
+        if let Some(keep) = &plan.keep {
             // Private mode: only the bound instance's own windows, each from its
             // own capture item. Anything missing fails closed.
             let target = self.target.ok_or("capture: Private mode without a bound target")?;
@@ -454,18 +468,12 @@ impl Capture for WinCapture {
                 })
                 .collect();
             self.last_private = Some(wanted);
-            (frame::composite(plan.region, &layers), Some(target), fresh)
+            Ok((frame::composite(plan.region, &layers), Some(target), fresh))
         } else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect, fresh) = self.monitor_stream(display)?;
             let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            (img, None, fresh)
-        };
-        // Unchanged screen: skip the encode and the send until the heartbeat.
-        if !fresh && self.last_sent.is_some_and(|t| t.elapsed() < HEARTBEAT) {
-            return Ok(None);
+            Ok((img, None, fresh))
         }
-        self.last_sent = Some(Instant::now());
-        self.encode(img, owner).map(Some)
     }
 }

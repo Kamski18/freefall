@@ -42,7 +42,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider
+from ..providers.base import Message, Provider, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
 from ..safety.acting import acting
@@ -89,6 +89,17 @@ ADOPT_NEVER = frozenset(
     }
 )
 RETARGET_POLL_S = 0.05
+# Turns in a row whose every line was refused before a run stops as stuck
+# (public #1226): a refused line never reaches the client, so the screen
+# cannot change and more turns only repeat the refusal.
+REFUSED_TURNS_LIMIT = 3
+REFUSED_STUCK = "every line was refused"
+# Told after an app opened in Background mode (the client said `open: app`).
+BACKGROUND_OPENED = (
+    "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
+    "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
+    "again to bring it forward; carry on with the task, or write done if opening it was the task."
+)
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -162,6 +173,9 @@ class BrainConfig:
     # The executor can `open "Name"` (any platform): the planner prompt offers
     # it instead of the Start menu or Spotlight.
     can_open: bool = False
+    # The client runs `copy X Y W H` (capability `copy`): the planner prompt
+    # offers it for screenshots instead of a system screenshot tool.
+    can_copy: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -178,6 +192,7 @@ GLOBAL_COMBOS = {
     "windows": [
         {"cmd"},
         {"cmd", "s"},
+        {"cmd", "shift", "s"},  # Snipping Tool overlay takes the pointer
         {"cmd", "r"},
         {"cmd", "tab"},
         {"control", "escape"},
@@ -422,6 +437,8 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
+        self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
+        self._blip_sleep = asyncio.sleep  # the wait before planning a turn again after a model blip; tests replace it
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
@@ -443,6 +460,7 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -600,9 +618,7 @@ class Brain:
             else:
                 self._refused_turn = True
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self._can_open() or (
-                    self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
-                )
+                can_open = self._can_open() or (self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos")
                 how = (
                     'To launch or switch to an app write open "App Name".'
                     if can_open
@@ -1362,16 +1378,19 @@ class Brain:
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
-<<<<<<< HEAD
-            self._opened = cmd.args["text"]
-            await self._wait_front(self._opened)
-=======
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
->>>>>>> 6066e577444ff92e4ec599dcc36925b476e09cd6
+            if self.cfg.background and res.opened_kind == "app":
+                # Background never brings an app forward, so the next
+                # screenshot still shows the old app in front. Without this a
+                # model opened the app again and again ("switch to safari"
+                # repeated for 23 s, public benchmark).
+                self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
+            if self._opened:
+                await self._wait_front(self._opened)
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1610,6 +1629,7 @@ class Brain:
             language=self.cfg.language,
             app_client=self.cfg.app_client,
             can_open=self._can_open(),
+            can_copy=self.cfg.can_copy,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
@@ -1680,6 +1700,7 @@ class Brain:
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
                 n_cmds += 1
+                self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -1810,7 +1831,19 @@ class Brain:
         progress, not stuck."""
         acts = self._turn_actions
         if not acts:
+            # A refused line is never recorded as an action, so a planner that
+            # keeps writing one (`press win+r` in Background mode) used to burn
+            # every turn and end as max_turns with nothing sent (public #1226).
+            if self._refused_turn and not self.cfg.guide:
+                self._refused_streak += 1
+                if self._refused_streak == 1:
+                    self._escalate_model("every action of the fast planner was refused")
+                if self._refused_streak >= REFUSED_TURNS_LIMIT:
+                    result.status = "stuck"
+                    result.error = f"{REFUSED_STUCK} in {self._refused_streak} turns in a row, so nothing ran"
+                    return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
+        self._refused_streak = 0
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
@@ -1824,12 +1857,34 @@ class Brain:
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
             return True
         if self._repeat_streak == 1:
+            self._escalate_model("the fast planner repeated the same actions without progress")
             self.feedback.append(
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
             )
         return False
+
+    def _escalate_model(self, why: str) -> bool:
+        """Switch the planner swarm to its stronger model, once per task."""
+        escalate = getattr(self.provider, "escalate", None)
+        if escalate is None:
+            return False
+        before = str(getattr(self.provider, "name", "fast planner"))
+        try:
+            switched = bool(escalate(why))
+        except Exception:
+            return False
+        if not switched:
+            return False
+        after = str(getattr(self.provider, "name", "strong planner"))
+        self.feedback.append(
+            f"The planner model was upgraded from {before} to {after} because {why}. "
+            "Look at the latest screenshot again and use a different plan to finish the task."
+        )
+        self.print(f"swarm: planner changed {before} -> {after} ({why})")
+        self._log("swarm_escalate", from_model=before, to_model=after, why=why)
+        return True
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
@@ -1952,6 +2007,23 @@ class Brain:
                     )
             self._last_mutating_cmd = None
         return no_change
+
+    async def screen_moved(self) -> bool | None:
+        """After the last action line that ran: True when a changed frame
+        shows it (or one was counted since), False when newer frames came and
+        none changed, None when no newer frame came at all (cannot tell).
+        Waits at most app_response_timeout_s. Used where nothing else checks
+        the screen afterwards: an instant scroll (public benchmark, "scroll
+        down" reported done while the page stayed still)."""
+        if self._last_dispatch_t is None or self._seq_at_mutation is None:
+            return None
+        changed = await self.ring.wait_change_after(
+            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+        )
+        if changed is not None or self._moved_since_mutation(self._last_posted_client_t):
+            return True
+        newest = self.ring.newest()
+        return False if newest is not None and newest.seq > self._seq_at_mutation else None
 
     def _moved_since_mutation(self, client_t: float | None) -> bool:
         """The ring counted a changed frame since the last click or Return.
@@ -2161,6 +2233,9 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         turn = 0
+        reread = False  # this turn was already planned again after an unreadable reply (#1060)
+        blip_retried = False  # this turn was already planned again after a model blip
+        escalated_retry = False  # this run was already retried on the strong swarm model
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -2201,6 +2276,10 @@ class Brain:
             self._turn_actions, self._repeat_blocked = [], []
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
+            self._turn_commands = 0
+            # _turn hands these to the model and clears them; a turn planned
+            # again after a model blip gets them back.
+            feedback_before, images_before = list(self.feedback), list(self.extra_images)
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -2223,10 +2302,69 @@ class Brain:
             try:
                 n, stopped = await turn_task
             except Exception as exc:
+                unreadable = self._model_failed and unreadable_reply(exc)
+                if unreadable and not reread and self._turn_commands == 0 and not self.killswitch.stopped:
+                    # Public #1060: the model server could not read the
+                    # reply (Ollama's Qwen tool-call parser) and nothing of
+                    # this turn ran, so planning it once more is safe. Once
+                    # per turn; a second failure ends the run below.
+                    reread = True
+                    self.print(f"model reply unreadable ({error_text(exc, limit=200)}); planning this turn once more")
+                    self._log("turn_retry", turn=turn, error=error_text(exc, limit=500))
+                    self.feedback.append(
+                        "Your last reply could not be read by the model server. Answer in plain command "
+                        "lines only, one per line, with no XML or tool-call markup."
+                    )
+                    turn -= 1  # the same turn again
+                    continue
+                wait = blip_delay(exc) if self._model_failed else None
+                if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:
+                    # A model blip (busy, a 5xx, a timeout, a dropped stream)
+                    # before any line of this turn went to the dispatcher:
+                    # nothing ran, so planning the turn once more is safe.
+                    # Once per turn; a second failure ends the run below.
+                    blip_retried = True
+                    self.print(
+                        f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:g} s"
+                    )
+                    self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait)
+                    await self._blip_sleep(wait)
+                    if self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                        break
+                    # The failed call took the previous turn's feedback and
+                    # extra pictures with it: the same turn gets them again.
+                    self.feedback = feedback_before + [f for f in self.feedback if f not in feedback_before]
+                    self.extra_images = images_before + self.extra_images
+                    turn -= 1  # the same turn again
+                    continue
+                if (
+                    self._model_failed
+                    and not escalated_retry
+                    and not self.killswitch.stopped
+                    and self._turn_commands == 0
+                    and self._escalate_model("the fast planner kept failing")
+                ):
+                    escalated_retry = True
+                    self.feedback = feedback_before + [f for f in self.feedback if f not in feedback_before]
+                    self.extra_images = images_before + self.extra_images
+                    self.print("swarm: retrying this turn on the strong planner")
+                    self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), swarm=True)
+                    turn -= 1
+                    continue
                 result.status, result.error = "error", error_text(exc)
+                if self._model_failed and (step := next_step(exc)):
+                    tried = " after one retry" if blip_retried else ""
+                    result.error = f"{step} (the model call failed{tried}: {error_text(exc, limit=200)})"
+                if unreadable and reread:
+                    result.error = (
+                        "the model server could not read the model's reply twice in a row, so the task "
+                        f"stopped ({error_text(exc, limit=200)}). Try again, or pick another model."
+                    )
                 if self._model_failed:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
+            reread = blip_retried = False
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"

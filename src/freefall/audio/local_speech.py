@@ -303,8 +303,18 @@ def remove(spec: str) -> None:
         raise LocalSpeechError(f"Cannot remove the speech model: {exc.strerror or exc}") from exc
 
 
-def language(supported: tuple[str, ...]) -> str:
-    """The user's first preferred language the model knows, else its first."""
+# Whisper's decoder knows these language codes; onnx-asr raises for any other.
+WHISPER_LANGUAGES = frozenset(
+    "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur "
+    "hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km "
+    "sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw "
+    "su yue".split()
+)
+_LANGUAGE_ALIASES = {"nb": "no", "iw": "he", "ji": "yi", "in": "id", "fil": "tl"}
+
+
+def preferred_languages() -> list[str]:
+    """The user's language tags, most preferred first."""
     wanted = [os.environ.get("FREEFALL_SPEECH_LANGUAGE", "")]
     if sys.platform == "darwin":
         try:
@@ -313,12 +323,36 @@ def language(supported: tuple[str, ...]) -> str:
             wanted += list(NSLocale.preferredLanguages())
         except ImportError:
             pass
+    elif sys.platform == "win32":
+        try:
+            import ctypes
+
+            buf = ctypes.create_unicode_buffer(85)  # LOCALE_NAME_MAX_LENGTH
+            if ctypes.windll.kernel32.GetUserDefaultLocaleName(buf, len(buf)):
+                wanted.append(buf.value)
+        except (AttributeError, OSError):
+            pass
     wanted.append(os.environ.get("LANG", ""))
-    for tag in wanted:
-        code = tag.replace("_", "-").split("-")[0].lower()
-        if code in supported:
-            return code
-    return supported[0]
+    return wanted
+
+
+def language(supported: tuple[str, ...]) -> str:
+    """The user's first preferred language the model knows, else its first.
+    A model that accepts any language (supported empty, Whisper) gets the
+    user's language instead, else English."""
+    codes = [tag.replace("_", "-").split("-")[0].lower() for tag in preferred_languages()]
+    codes = [_LANGUAGE_ALIASES.get(c, c) for c in codes if c]
+    if supported:
+        return next((c for c in codes if c in supported), supported[0])
+    return next((c for c in codes if c in WHISPER_LANGUAGES), "en")
+
+
+# Whisper's decoder can run to its 448-token limit on blank or noise audio:
+# measured 15-36 s of CPU time for one noise-only utterance, which held the
+# wake loop. Speech needs about 4 tokens a second, so cap the decode by the
+# audio length; 8/s leaves room for fast speech and punctuation.
+def whisper_max_tokens(seconds: float) -> int:
+    return min(448, max(16, int(16 + 8 * seconds)))
 
 
 class Model:
@@ -329,13 +363,27 @@ class Model:
 
         m = MODELS[spec]
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = min(THREADS, os.cpu_count() or 1)
+        # Whisper also scales with threads up to 8 here; Parakeet was slower past 4.
+        threads = 8 if m.kind == "whisper" else THREADS
+        opts.intra_op_num_threads = min(threads, os.cpu_count() or 1)
         opts.log_severity_level = 3
-        self.np, self.spec = np, spec
-        self.options = {"language": language(m.languages)} if m.languages else {}
+        self.np, self.spec, self.kind = np, spec, m.kind
+        # Whisper misreads short utterances as another language when left to
+        # detect it, so it always gets one; Parakeet detects its own.
+        self.options = {"language": language(m.languages)} if m.kind == "whisper" or m.languages else {}
         self.asr = onnx_asr.load_model(
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )
+        self.cap = 448
+        if m.kind == "whisper":
+            # shortcut: onnx-asr 0.13 has no token cap on recognize(); wraps its
+            # private decoder loop. Recheck on an onnx-asr upgrade.
+            decode = self.asr.asr._decoding
+
+            def bounded(features, tokens, max_length=448):
+                return decode(features, tokens, min(max_length, self.cap))
+
+            self.asr.asr._decoding = bounded
 
     def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
         np = self.np
@@ -345,8 +393,13 @@ class Model:
             wave = np.interp(at, np.arange(len(wave)), wave).astype(np.float32)
         if len(wave) < RATE // 10:
             return ""
+        self.cap = whisper_max_tokens(len(wave) / RATE)
         # The loaded model is shared. Override its default only for this utterance.
-        options = {"language": language_hint} if language_hint in MODELS[self.spec].languages else self.options
+        hint = (language_hint or "").replace("_", "-").split("-")[0].lower()
+        if hint and (hint in MODELS[self.spec].languages or self.kind == "whisper" and hint in WHISPER_LANGUAGES):
+            options = {"language": hint}
+        else:
+            options = self.options
         return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
 
 

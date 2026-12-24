@@ -19,6 +19,7 @@ MAC = {
     "forward": ("cmd", "]"),
     "reload": ("cmd", "r"),
     "new_tab": ("cmd", "t"),
+    "close_tab": ("cmd", "w"),
     "undo": ("cmd", "z"),
 }
 OTHER = {
@@ -27,6 +28,7 @@ OTHER = {
     "forward": ("alt", "right"),
     "reload": ("control", "r"),
     "new_tab": ("control", "t"),
+    "close_tab": ("control", "w"),
     "undo": ("control", "z"),
 }
 
@@ -54,6 +56,9 @@ PHRASES = [
     ("open a new tab", "new_tab"),
     ("Nueva pestaña", "new_tab"),
     ("abre una nueva pestana", "new_tab"),
+    ("close this tab", "close_tab"),
+    ("close tab", "close_tab"),
+    ("cierra esta pestaña", "close_tab"),
     ("undo", "undo"),
     ("Undo that, please", "undo"),
     ("Deshacer", "undo"),

@@ -7,49 +7,52 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Kamski18/freefall/actions/workflows/ci.yml"><img src="https://github.com/Kamski18/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Windows-native%20app-0078D4" alt="Windows native app">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+<p align="center"><b>Freefall Windows fork. Talk, it clicks.</b></p>
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
-Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
+> **Fork note.** This is a community fork of [Freefall](https://github.com/walidboulanouar/freefall) by Walid Boulanouar. It keeps the MIT license and the original copyright notice. It adds a native Windows desktop app with wake mode, a room-noise check with a live waveform, a live transcript and a typing animation for answers. It is not the official upstream project. The Windows MSI is published in [this fork's releases](https://github.com/Kamski18/freefall/releases); the macOS and Linux builds come from the upstream tree.
+
+### What this fork adds
+
+This fork is made for everyday use on Windows. It keeps the upstream brain and protocol, and adds:
+
+- **Native Windows app.** A tray icon, a borderless panel and a companion that follows your pointer.
+- **Wake mode.** The microphone stays open. Say the wake name (**jarvis** by default) or a clear command such as "open Notepad", "scroll down" or "take a screenshot". Once awake, ask in natural words. It ignores unclear speech and other languages while it waits. Say "stop" to sleep again.
+- **Animated companion.** When asleep, the Drop follows your pointer. When it hears the wake name, it docks at the top centre as a glowing sphere with a halo, orbiting sparks and a soft bounce. A speech bubble shows each reply as the words type on.
+- **Voice check.** A card in the panel shows the room noise in dB, a live microphone waveform and a verdict: **Good**, **OK**, **Noisy** or **Too noisy**. It uses the same room-noise floor as the wake detector, so you can see whether the room suits voice wake before you speak.
+- **Live transcript.** Partial words appear under the waveform while you speak. The final text replaces them when you stop. Short commands skip partial text so they stay fast.
+- **Smooth answer typing.** Replies type on smoothly in the Answer card and in the companion speech bubble (up to 0.9 s for a long reply).
+- **Instant commands and screenshots.** Common requests skip the model and run at once, including full-screen screenshots to the clipboard without the Snipping Tool. In Drive mode, a copied screen region shows a growing selection outline while the pointer glides across it. See [Instant commands](#instant-commands-no-model-about-a-millisecond), [Screenshots and copy](#screenshots-and-copy) and [Planner swarm](#planner-swarm).
+- **Planner swarm.** The fast planner handles a task. If it gets stuck, repeats actions without progress or keeps failing, a stronger backup model takes over for the rest of the task. The backup runs only when needed and only if its key is set.
+
+Freefall is a voice and screen agent that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
 ## Install
 
-macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases).
+**Windows (this fork, beta).** Download `Freefall-windows-x64.msi` from [this fork's releases](https://github.com/Kamski18/freefall/releases) and run it, then follow the steps in [The Windows app: install and use](#the-windows-app-install-and-use). The MSI is not code-signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. Release notes for the current beta: [v0.3.0-beta.1](docs/release-notes/v0.3.0-beta.1.md).
 
-<p>
-  <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>
-</p>
+To build the Windows app from source instead:
 
-One line in Terminal (checks the SHA-256 before it installs anything, no sudo):
-
-```bash
-curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh
+```powershell
+git clone https://github.com/Kamski18/freefall
+cd freefall
 ```
 
-Homebrew is not published yet. Use the one-line installer or the DMG above.
-
-From source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
+Then follow [Option B: from source](#2-install-it). Prebuilt macOS and Linux installers are published by [upstream Freefall](https://github.com/walidboulanouar/freefall/releases). For the macOS app from source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-git clone https://github.com/walidboulanouar/freefall && cd freefall
+git clone https://github.com/Kamski18/freefall && cd freefall
 make app                      # Python brain in .venv + Freefall.app, one command
 open app/build/Freefall.app
 ```
-
-**First open of the DMG.** Freefall is not signed with an Apple Developer ID yet, so macOS blocks the first open:
-
-1. Drag Freefall to Applications and open it once. macOS says it cannot check it.
-2. Open System Settings > Privacy & Security and click **Open Anyway** (on macOS 14 you can instead right-click the app and choose **Open**).
-
-Once is enough. The one-line installer skips this step: it checks the download against the release's `SHA256SUMS` first and only then clears the quarantine flag on Freefall.app.
 
 The app starts its own brain. Onboarding asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), tells you plainly what it will send and to whom (see [What leaves your computer](#what-leaves-your-computer)), then runs a **dry run**: Freefall plans steps on your real screen and shows where it would act, and clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network.
 
@@ -288,6 +291,242 @@ Swift tests run offline (no capture, no microphone, no posted input; one test st
 cd app && ./scripts/test.sh                # use this rather than plain `swift test` with only the Command Line Tools
 ```
 
+## The Windows app: install and use
+
+Freefall for Windows is the desktop app `freefall-windows-app` in `clients/windows`: a tray icon, a borderless panel drawn with the same colours, type and motion as the macOS app, and the Drop companion that follows your pointer.
+
+This is a beta: see the [v0.3.0-beta.1 release notes](docs/release-notes/v0.3.0-beta.1.md) for what is new and known limits.
+
+### 1. What you need
+
+- Windows 10 or 11, 64-bit.
+- A model that can see screenshots: an OpenRouter key or a Google Gemini key works well (see [Use any model](#use-any-model)).
+- A speech-to-text key to talk to it: Google Gemini (`gemini:gemini-2.5-flash` is fast). You can always type instead.
+- Python 3.11 or newer, and Rust (`cargo`) only when you build the app from source.
+
+### 2. Install it
+
+**Option A: the installer.** Open [this fork's releases page](https://github.com/Kamski18/freefall/releases) and download `Freefall-windows-x64.msi` under **Assets** of the latest beta (`v0.3.0-beta.1`). Run it and follow the setup screens. The MSI is not signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. It installs for all users in `C:\Program Files\Freefall`, puts its tools on your PATH, adds **Freefall** to the Start menu, and the Start menu entry runs the native window, which starts the bundled brain itself.
+
+**Option B: from source.** In PowerShell, in the folder where you want the code:
+
+```powershell
+git clone https://github.com/Kamski18/freefall
+cd freefall
+python -m venv .venv
+.\.venv\Scripts\pip install -e .
+cargo build --release --locked --manifest-path clients\Cargo.toml -p freefall-windows --bin freefall-windows --bin freefall-windows-app
+copy clients\target\release\freefall-windows.exe .venv\Scripts\
+copy clients\target\release\freefall-windows-app.exe .venv\Scripts\
+```
+
+Then run `.\.venv\Scripts\freefall-windows-app.exe`, or add `.venv\Scripts` to your PATH and type `freefall-windows-app` from any folder. Run `.\.venv\Scripts\freefall.exe` the same way for the command line tools.
+
+A source run does not show up in Windows search by itself. To add **Freefall** to the Start menu and the desktop, run this in PowerShell inside the repo folder:
+
+```powershell
+$exe = (Resolve-Path .\.venv\Scripts\freefall-windows-app.exe).Path
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Freefall.lnk")
+$link.TargetPath = $exe
+$link.WorkingDirectory = (Get-Location).Path
+$link.Save()
+Copy-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Freefall.lnk" "$([Environment]::GetFolderPath('Desktop'))\Freefall.lnk"
+```
+
+If the build fails with `LNK1104`, the folder path is too long for the linker. Clone to a shorter path, or set `$env:CARGO_TARGET_DIR = "C:\ft"` for the build.
+
+### 3. Add your keys
+
+Open a PowerShell window and set the keys the app needs. `setx` saves them for your Windows user; open a new window after it for the change to apply.
+
+```powershell
+setx OPENROUTER_API_KEY "sk-or-..."   # the model that plans and reads the screen
+setx GEMINI_API_KEY "AIza..."         # speech to text (voice) and Gemini models
+```
+
+You can use other providers instead: set their key variable the same way and name them in the config file below (see [Use any model](#use-any-model)). Check what Freefall sees (names only, never the key values). Installed from the MSI:
+
+```powershell
+& "$env:ProgramFiles\Freefall\brain\python\python.exe" -I -B -m freefall.cli doctor
+```
+
+Built from source:
+
+```powershell
+.\.venv\Scripts\freefall.exe doctor
+```
+
+Restart the app after setting or changing keys.
+
+### 4. Pick your model and voice (optional)
+
+Freefall works with no config file: it plans with OpenRouter's `google/gemini-3.1-flash-lite` and uses `decider = "local"` for safety checks. To choose your own, create `%USERPROFILE%\.config\freefall\config.toml` (in File Explorer, open your user folder and create `.config\freefall\config.toml`; or run `New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\freefall"` and `notepad "$env:USERPROFILE\.config\freefall\config.toml"` in PowerShell) with:
+
+```toml
+provider = "openrouter:google/gemini-3.1-flash-lite"   # the model that plans
+stt = "gemini:gemini-2.5-flash"                       # speech to text (fast)
+decider = "local"                                     # safety checks, offline
+drive_allowed = true                                  # lets the app switch to Drive mode
+stt_language = "en"                                   # optional: "en", "fr", "ar", ...
+wake_name = "jarvis"                                  # say this name to wake it (default: jarvis)
+```
+
+Restart the app after you change this file. Without an `stt` line, Freefall uses OpenAI speech to text and needs `OPENAI_API_KEY`. A `freefall.toml` in the folder where the brain starts also works, but that file may not set keys or endpoints.
+
+### 5. Start the app and give it a task
+
+1. Start `freefall-windows-app` (or **Freefall** from the Start menu). The panel opens, a tray icon appears at the taskbar corner, and a small Drop follows your pointer.
+2. The app starts the brain itself (the `freefall serve` process, with no console window) when nothing answers on `127.0.0.1:8765`. The header dot turns green and says **Ready**. The brain log is `%LOCALAPPDATA%\freefall\brain.log`.
+3. Pick a mode at the top of the panel (see the table below). **Drive** is the default: it uses your real mouse and keyboard and does any task, with no permission prompts. **Dry-run** shows what it would do and clicks nothing. **Background** needs a target app name, for example `chrome` or `notepad`; a field appears under the mode buttons.
+4. Give the task: type it in the **Ask** field and press **Enter**, or hold **Ctrl+Space** from any app, say what you want, and let go. You can also say **jarvis** and then your request, or say a clear command such as "take a screenshot". For example: "open my calendar and show me what is important" or "read the MAT group on Telegram in Chrome and tell me what is upcoming due".
+5. Watch the **Now** card in the panel. Each step appears as it runs, with a check or a cross, and the timer shows how long it has taken. The Drop shows a pill with the state word (**Thinking**, **Working**, ...) and a stop button.
+6. Stop whenever you want: click the **Stop** button on the Now card or on the Drop pill, or press **Esc** twice within one second. In Drive mode, touching your mouse or keyboard stops the command at once and lets go of every held key and button.
+7. When Freefall needs your approval (before a send, delete, payment or password), a **Confirm** card shows with a countdown ring, **Cancel** and **Now**. Click **Now** to allow the step or **Cancel** to refuse it.
+8. Read the reply in the **Answer** card. The words type on smoothly; the same text appears in the bubble under the companion. **Copy** puts it on the clipboard; **Dismiss** hides it. Finished tasks stay under **Recent** with their duration.
+9. To close the panel, press **Esc** or click **Hide**; the task keeps running and the tray icon stays. To stop everything, click **Quit** in the panel footer, or right-click the tray icon and choose **Quit**. That also stops the brain the app started.
+
+### The panel, part by part
+
+| Part | What it shows and does |
+|---|---|
+| Header | The Drop mark, the word "Freefall", a status dot and the state word: Ready, Listening, Thinking, Working, Paused, Waiting for you, Connecting, Error. |
+| Companion | The Drop follows your pointer while asleep. When the wake name is heard it moves to the top centre and becomes an animated sphere (halo, orbiting sparks, soft bounce). A speech bubble under it shows the reply as the words type on, and a state pill with **Stop** shows while a task runs. |
+| Sending line | What Freefall shares, or the brain's note or error in plain words. |
+| Ask field | Your typed request. Enter sends it. Esc hides the panel. |
+| Hint line | The talk shortcut (hold `Ctrl+Space`) and an instant example. |
+| Wake name | The name that wakes Freefall, **jarvis** by default. Change it here and press Enter; it is saved in `config.toml` as `wake_name`. |
+| Voice check | Room noise in dB, a live waveform of the microphone and a verdict: **Good**, **OK**, **Noisy** or **Too noisy**, with what to do. The verdict uses the room-noise floor: **Good** at -50 dB or less, **OK** to -38 dB, **Noisy** to -30 dB, **Too noisy** above -30 dB. Under it, the live transcript of what Freefall hears: partial words while you speak, then the final text. |
+| Mode buttons | Dry-run, Background, Drive, Guide, with a note that says what the selected mode does. Background shows the target app field. |
+| Answer card | The assistant's reply (`say` text) with **Copy** and **Dismiss**. The text types on smoothly (up to 0.9 s for a long reply); the companion bubble shows the same animation. |
+| Now card | The running task: title, elapsed time, **Stop** button, and each step with a check or a cross. |
+| Confirm card | A step that needs your approval: a countdown ring, **Cancel** and **Now**. |
+| Recent | The last five tasks, with a check or a cross, the duration and the age. |
+| Footer | **Hide** hides the panel to the tray. **Quit** stops the app and the brain it started. |
+
+The panel follows the Windows light or dark theme. For testing, the environment variable `FREEFALL_THEME=light` or `FREEFALL_THEME=dark` forces one.
+
+### The modes
+
+| Mode | What it does | Your pointer and keyboard |
+|---|---|---|
+| Dry-run | Plans the steps on your real screen and shows where it would act. Nothing is clicked or typed. | Untouched. Moving the mouse or typing can interrupt it. |
+| Background | Acts inside the target app only: presses buttons, focuses fields and types through Windows accessibility, else posts input to that app's windows. Another app can stay in front. | Your pointer never moves. Keep working in other apps. |
+| Drive | Uses your real mouse and keyboard, like a person. Asks for your consent the first time. | Freefall moves them. Move the mouse or press a key to take over; the command stops and held keys are released. |
+| Guide | Answers "how do I...?" questions on screen. It never clicks or types: acting commands are refused in this mode. | Untouched. You do the steps. |
+
+### Voice
+
+- **Always hearing.** The microphone stays open. Freefall hears you all the time and waits for its wake name, **jarvis** by default. Say "jarvis" (or the name in the **Wake name** field, saved in `config.toml` as `wake_name`) and the status becomes **Awake**. Then say what you want. You can also wake it with a clear English command, such as "open Notepad", "scroll down" or "take a screenshot", and skip the name for a one-shot request. While it waits, unclear speech and other languages are ignored. Say "stop" to stop the task and go back to waiting for the wake name. It still hears you after "stop".
+- **Animated companion.** While asleep, the Drop follows your pointer. When the wake name is heard, it moves to the top centre and becomes a glowing sphere with a halo, orbiting sparks and a soft bounce. A speech bubble under it types out each reply smoothly. Say "stop" to put it back to sleep and let it follow your pointer again.
+- **Spoken confirmations.** When Freefall asks before a step (for example, closing an app or sending an email), the panel opens with the Confirm card without taking focus from your app. Say "yes" to allow it or "no" to refuse it, or click **Now** / **Cancel**. A new spoken request replaces the running task.
+- **Standing rules.** Say "jarvis, from now on, send the email whenever I snap my finger". Freefall saves the rule in `%USERPROFILE%\.config\freefall\triggers.json`. When you snap your fingers, it starts the saved request. Sending still needs a confirmation: snap again or say "yes".
+- Hold **Ctrl+Space** from any app and speak. The status becomes **Listening**. Let go of the keys when you are done and the status becomes **Thinking**. Push to talk still works while wake mode is on.
+- The microphone stays open between talks, so the first word is not cut off.
+- Speech to text runs after you let go (about 1 second with `gemini:gemini-2.5-flash`). The text goes to the planner like a typed request. Say "stop" to stop a task, like Esc twice.
+- If nothing happens, read the note under the header and `%LOCALAPPDATA%\freefall\brain.log`. A missing speech-to-text key, or an OpenAI key without credit, shows there as an error.
+- **Voice check.** The panel shows a live waveform and the room noise level. If the verdict says **Noisy** or **Too noisy**, move closer to the microphone or lower the background sound so the wake name is heard. The room noise is the quiet floor of the last 6 seconds, and the check uses the same threshold as the wake detector.
+- **Live transcript.** While you speak, the panel shows partial words under the waveform. When you stop, the final text replaces it and the request starts. Partial text starts after 2 seconds of speech, so short commands skip it and stay fast.
+- Windows Settings > Privacy & security > Microphone must allow desktop apps.
+- Set `stt_language` in the config if short requests come out in the wrong language. Leave it out to detect the language automatically.
+
+### Instant commands (no model, about a millisecond)
+
+Simple requests skip the model and run at once, through the same safety checks and mode:
+
+| Say or type | What it does |
+|---|---|
+| take a screenshot, screenshot | Copies the whole screen to the clipboard at full resolution. No Snipping Tool and no model call. See [Screenshots and copy](#screenshots-and-copy). |
+| google cats, search the web for cats, look up cats | Opens a Google search in your default browser. |
+| scroll up, scroll down, scroll down more | Scrolls at your pointer (spoken) or the screen centre (typed). |
+| scroll down a page, half a page, 2 pages | Scrolls by whole or part pages; "page up" and "page down" also work. |
+| scroll to top, go to the bottom | Jumps to the top or bottom of the page. |
+| next tab, previous tab | Presses Ctrl+Tab or Ctrl+Shift+Tab. |
+| close this tab, close tab | Presses Ctrl+W in a browser (Cmd+W on macOS). Asks for confirmation first. |
+| zoom in, zoom out | Presses Ctrl+= or Ctrl+-. |
+| find, back, forward, reload, new tab | Presses the browser shortcut (find, back, forward, reload and new tab work only in a known browser). |
+| copy, paste, cut, select all | Presses Ctrl+C, Ctrl+V, Ctrl+X or Ctrl+A in the active app. |
+| undo | Presses Ctrl+Z (Cmd+Z on macOS). |
+| volume up, volume down 10%, slow down the volume like 10% | Raises or lowers the volume (each key press is about 2% on Windows); also mute and unmute. |
+| press ctrl+t, press return | Presses the keys you name. |
+| click, double click, right click | Clicks where your pointer is when you let go of the talk keys (spoken only). |
+| type hello, type "see you at 5, ok" | Types the text. |
+| open Chrome, open Notepad, open Downloads | Opens the app or folder. |
+| open example.com | Opens a web page in your default browser. |
+| stop | Stops the task, like Esc twice. |
+| again, a little more | Repeats your last scroll within 15 seconds. |
+
+Everything else goes to the model.
+
+### Screenshots and copy
+
+- **Full screen.** Say or type "take a screenshot" (also "capture the screen" or "screenshot"). Freefall copies the whole screen to the clipboard at full resolution in about a millisecond, with no model call and without the Snipping Tool or Win+Shift+S. Paste with Ctrl+V in any app that takes pictures.
+- **A region.** The planner can also write `copy X Y W H` to copy one part of the screen, for example a dialog box or an error message. Freefall takes a full-resolution still of that region, pads the edges by a small margin so letters are not cut off, and puts the picture on the clipboard.
+- **Drive animation.** In Drive mode, the pointer glides smoothly from the top-left corner to the bottom-right corner of the copied region while a thin selection outline grows with it, then stays for a moment so you see what was copied. Background mode copies without moving the pointer; Dry-run plans the copy and puts nothing on the clipboard.
+- **No Snipping Tool.** The Windows app uses its own selection outline and the Windows clipboard directly. It never opens the Snipping Tool or sends Win+Shift+S.
+
+### Planner swarm
+
+Freefall starts each task with the fast planner model from your `provider` setting. If that model gets stuck, repeats the same actions without progress, has every action refused or keeps failing, the brain switches to a stronger backup model for the rest of the task. The backup is tried only when the fast model fails and only when its API key is set; a normal task never calls it.
+
+With a Gemini or OpenRouter key, the default backup candidates are Gemini and OpenRouter vision models (for example `gemini:gemini-3.5-flash-lite` after `gemini:gemini-3.1-flash-lite`). Each model keeps its own failover chain, so a provider with no credit or a network error also falls back to the next model in its chain. Swarm switches are recorded in the brain log as `swarm_escalate` with the reason.
+
+### One app at a time (Private mode)
+
+With a target app in Background mode, Freefall limits itself to that app: it captures only that app's windows and reads only that app's accessibility elements. The model then gets the app's elements as a numbered list (`#12 button "Search"`) and can act on them with `press #12`, `type #12 "hello"` or `focus #12`. Windows draws its yellow capture border around the shared app while the run lasts. The target name is the program name without `.exe`: `notepad`, `chrome`, `msedge`, `explorer`.
+
+### Hotkeys
+
+| Keys | Where | What it does |
+|---|---|---|
+| **Ctrl+Alt+Space** | Anywhere | Open the panel, or hide it if it is open. |
+| **Ctrl+Alt+Q** | Anywhere | Quit the app. |
+| **Ctrl+Space** (hold) | Anywhere | Talk to Freefall. Let go to send. |
+| **Enter** | Ask field | Send the task. |
+| **Esc** | Ask or target field, or the panel | Hide the panel. The running task keeps going. |
+| **Esc, Esc** (twice within 1 second) | Anywhere | Stop everything at once: the task, Live mode, and every held key or mouse button. |
+| Tray icon click or double-click | Taskbar corner | Open or hide the panel. |
+| Tray icon right-click | Taskbar corner | **Open Freefall** or **Quit**. |
+| Click **Stop** | Now card or Drop pill | Stop the running task. |
+| Click **Now** or **Cancel** | Confirm card | Allow or refuse the step that waits for you. |
+
+The Esc-twice monitor counts only your own key presses; keys the agent presses itself do not count.
+
+### Command line on Windows
+
+The app is a thin window around the same brain and client core as the command line:
+
+```powershell
+freefall-windows-app --mode dry-run                      # the window; modes: dry-run, background, drive
+freefall-windows-app --mode background --target notepad  # with a target app from the start
+freefall-windows-app --quit                              # stop a running window and the brains it started
+
+freefall serve                                           # the brain on its own (the app does this for you)
+freefall doctor                                          # keys, model, speech to text, and what to fix
+freefall-windows --text "open Notepad" --mode dry-run    # headless client, prints commands, no window
+freefall replay runs\                                    # timing table of the last run
+```
+
+### Not in the Windows app yet
+
+- Spoken replies and Live mode.
+- Onboarding, and the History and Settings windows: edit `%USERPROFILE%\.config\freefall\config.toml` instead.
+- A floating confirmation pill next to the Drop: approvals show in the Confirm card in the panel.
+- Drawings and ink in Guide mode, and the flight or trail animation to the target.
+- Reading web pages as text: Chrome content is read from the screenshot and, with a target app, from its accessibility list.
+
+### If something goes wrong
+
+- The header says **Not reachable** or **Connecting**: start the brain by hand with `freefall serve` in a terminal and read its output, or check `%LOCALAPPDATA%\freefall\brain.log`.
+- A task fails at once with a key error: check `freefall doctor` and that you opened a new terminal after `setx`.
+- Voice does nothing: check `stt` in the config file, the key, and the microphone permission in Windows Settings. Try typing the same request to see whether the planner works.
+- Clicking **Drive** makes the session close: add `drive_allowed = true` to `%USERPROFILE%\.config\freefall\config.toml`, then restart the app.
+- Closing an app or tab seems to do nothing: look for the **Confirm** card (the panel opens by itself) and click **Now**, or say "yes". In Drive mode, Freefall hands focus back to your app before it sends the close keys.
+- Wake mode does not wake: check the **Voice check** verdict. If it says **Noisy** or **Too noisy**, move closer to the microphone or lower the background sound and say the wake name again. Check that the wake name matches the **Wake name** field.
+- A screenshot is missing or blank: check the mode at the top of the panel. Dry-run plans the copy and puts nothing on the clipboard; use Drive or Background mode.
+- A snap rule does not run: check that it was saved in `%USERPROFILE%\.config\freefall\triggers.json`, and say "jarvis, from now on, send the email whenever I snap my finger" again. Snaps need a loud sharp sound close to the microphone.
+- The Drop stays on screen: it is the companion. It goes away when you click **Quit** (panel footer or tray menu) or run `freefall-windows-app --quit`.
+- Slow first request after a fresh start: the brain opens its network connections when it starts; the first request can still take an extra second.
+
 ## Use it from other agents (MCP)
 
 `freefall mcp` serves MCP over stdio. For HTTP, set `FREEFALL_MCP_TOKEN` to a random secret generated with `openssl rand -hex 32`, start `freefall mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `http://127.0.0.1:8766/mcp`. Put your provider keys in the environment the server starts in. If a client cannot find `freefall`, use the full path from `command -v freefall`.
@@ -339,6 +578,7 @@ Run `freefall serve` with the app connected and the MCP server drives the app th
 | `gemini-computer-use:<model>` | Gemini Computer Use, actions converted to commands |
 | `openrouter:<model id>` | any model on OpenRouter, e.g. `openrouter:anthropic/claude-haiku-5.5` |
 | `deepseek:<model>` | DeepSeek Chat Completions, streamed with thinking off, e.g. `deepseek:deepseek-flash` (`deepseek-v4-pro` cannot read images) |
+| `nvidia:<model>` | NVIDIA NIM OpenAI-compatible API, e.g. `nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b` (vision; reasoning off by default) |
 | `ollama:<model>`, `lmstudio:<model>`, `vllm:<model>`, `openai-compatible:<model>` | local or self-hosted servers |
 | `chatgpt:` or `chatgpt:<model>` | your ChatGPT plan, no API key: runs the Codex CLI you installed and signed in with (`codex login`), locked down (no shell, apps, web search or MCP servers, read-only, ephemeral) to one tool that returns command lines. In the app: Settings > Models > Use my ChatGPT plan |
 
@@ -361,7 +601,7 @@ In the app, download and pick one in Settings > Voice. From the command line: `f
 
 To remove a downloaded model, run `freefall speech-model remove <model>`, for example `freefall speech-model remove parakeet:v3`. If Windows says a file is in use, close the program using the model and retry. The command prints `missing` once the model folder is gone.
 
-Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, ...) at call time and never written to disk. Use another variable name with `--key-env anthropic=MY_CLAUDE_KEY`. See `.env.example`.
+Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `NVIDIA_API_KEY`, ...) at call time and never written to disk. Use another variable name with `--key-env anthropic=MY_CLAUDE_KEY`. See `.env.example`.
 
 Pointer lane (optional): with `FREEFALL_POINTER=dexter` and `FREEFALL_DEXTER_URL=ws://host:port/ws` pointing at a running Dexter-1 server, the planner can write `point "Click the \"Apply\" button"` and a small pointer model finds the target. The clicks, scrolls and drags it returns go through the same safety gate and modes. It only sees frames of the one app the client targets. On an M1 Pro (MLX) a step takes about 0.95 s; a 4090-class GPU is built for about 0.13 s. `freefall doctor` checks the connection. The instruction text and the app's frames go to that server: for a remote one use `wss://` or an SSH tunnel and set `DEXTER_SERVER_KEY` (server) and `FREEFALL_DEXTER_KEY` (Freefall); `ws://` to another host is refused unless `FREEFALL_DEXTER_ALLOW_CLEARTEXT=1`.
 
@@ -476,7 +716,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview (an MSI installer, not signed yet) and a Linux preview (an AppImage for X11 and Wayland), on the [releases page](https://github.com/walidboulanouar/freefall/releases). Both still need more testing on real machines, so expect rough edges and please report what you find.
+**Windows or Linux?** This fork publishes a beta Windows MSI (the native desktop app) on [this fork's releases page](https://github.com/Kamski18/freefall/releases); follow [The Windows app: install and use](#the-windows-app-install-and-use). Upstream v0.2.0 has a Windows preview and a Linux preview (an AppImage for X11 and Wayland) on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases). They still need testing on real machines, so expect rough edges and please report what you find.
 
 <a id="intel-mac"></a>**Intel Mac?** Not supported in v0.2.0, and not tested. `Freefall-macOS.dmg` is built for Apple silicon only. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). Freefall does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 

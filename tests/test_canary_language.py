@@ -53,7 +53,30 @@ def test_preloaded_model_does_not_keep_another_requests_language(runtime):
     assert [call.kwargs["language"] for call in calls] == ["fr", "es", "en", "fr"]
 
 
-@pytest.mark.parametrize("spec", ["parakeet:v3", "whisper:small", "whisper:turbo"])
-def test_auto_detecting_models_keep_their_own_language_detection(runtime, spec):
-    recognize(spec, "fr")
+def test_parakeet_keeps_its_own_language_detection(runtime):
+    recognize("parakeet:v3", "fr")
     assert "language" not in runtime.load_model.return_value.recognize.call_args.kwargs
+
+
+@pytest.mark.parametrize("spec", ["whisper:small", "whisper:turbo"])
+def test_whisper_uses_the_configured_language_and_defaults_to_english(runtime, spec):
+    recognize(spec, "")
+    assert runtime.load_model.return_value.recognize.call_args.kwargs["language"] == "en"
+    recognize(spec, "fr-FR")
+    assert runtime.load_model.return_value.recognize.call_args.kwargs["language"] == "fr"
+    recognize(spec, "xx")  # not a Whisper language: keeps the default
+    assert runtime.load_model.return_value.recognize.call_args.kwargs["language"] == "en"
+
+
+def test_whisper_decoding_is_capped_for_short_audio(runtime):
+    """Noise made Whisper decode to its 448-token limit (about 16 s): the cap
+    keeps the decoder work in line with the audio length instead."""
+    orig = MagicMock(name="decode")
+    runtime.load_model.return_value.asr._decoding = orig
+    assert recognize("whisper:small", "") == "test"
+    bounded = runtime.load_model.return_value.asr._decoding
+    bounded("f", "t", 448)
+    # PCM is 0.2 s at 16 kHz: 16 + 8 * 0.2 = 17 tokens, far under 448.
+    assert orig.call_args.args == ("f", "t", 17)
+    bounded("f", "t", 3)  # the language-detection step keeps its own 3-token cap
+    assert orig.call_args.args == ("f", "t", 3)
