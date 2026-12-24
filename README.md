@@ -20,6 +20,8 @@
 
 > **Fork note.** This is a community fork of [Freefall](https://github.com/walidboulanouar/freefall) by Walid Boulanouar. It keeps the MIT license and the original copyright notice. It adds a native Windows desktop app with wake mode, a room-noise check with a live waveform, a live transcript and a typing animation for answers. It is not the official upstream project. The Windows MSI is published in [this fork's releases](https://github.com/Kamski18/freefall/releases); the macOS and Linux builds come from the upstream tree.
 
+> **Fork scope.** This fork mainly focuses on Windows. We only use free AI tools for this fork, so do not expect too much.
+
 ### What this fork adds
 
 This fork is made for everyday use on Windows. It keeps the upstream brain and protocol, and adds:
