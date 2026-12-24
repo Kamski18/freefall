@@ -299,9 +299,9 @@ def test_pointer_maps_through_region_or_display():
 
 
 # ------------------------------------------------------------- session wire
-def frame(seq=17):
+def frame(seq=17, color="white"):
     buf = BytesIO()
-    Image.new("RGB", (128, 96), "white").save(buf, "JPEG")
+    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
     return HEADER.pack(1, 0.5, seq) + buf.getvalue()
 
 
@@ -488,17 +488,24 @@ def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
     NoNetwork(monkeypatch)
 
     async def run():
-        async with client("drive") as (ws, s):
+        # The drive-mode scroll check waits for a changed frame; keep that wait
+        # short because this test sends no new frame after the acknowledgement.
+        async with client("drive", app_response_timeout_s=0.1) as (ws, s):
             await send(ws, "input.text.append", text="scroll down 2", pointer=dict(x=110, y=60))
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "scroll 20 20 0 240" and c["mode"] == "drive"
             await ack(ws, c)
+            # The drive-mode scroll check waits for a changed frame: show one.
+            await ws.send(frame(seq=18, color="black"))
+            await send(ws, "media.frame.meta", seq=18, display=7)
             await asyncio.wait_for(s.job, 1)
             # No pointer with this request (typed): the frame centre.
             await send(ws, "input.text.append", text="a little more")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "scroll 64 48 0 120"
             await ack(ws, c)
+            await ws.send(frame(seq=19, color="gray"))
+            await send(ws, "media.frame.meta", seq=19, display=7)
             await asyncio.wait_for(s.job, 1)
             # A typed "click" has no pointer: nothing is clicked.
             await send(ws, "input.text.append", text="click")

@@ -188,11 +188,21 @@ def test_another_key_just_after_the_prompt_still_interrupts_the_line(delay_s):
     assert brain.takeovers == 1 and result.status == "stopped"
 
 
-def test_failed_cli_open_cannot_type_in_the_previous_app():
+def test_failed_cli_open_cannot_type_in_the_previous_app(monkeypatch):
     script = 'open "Example"\ntype "sample"\npress return\ndone "filled"\n'
     brain, provider, backend, _ = make(script, dry_run=False, max_turns=1, app_response_timeout_s=0.01)
     # The CLI's real open refusal, still with the recording DryRunBackend.
     brain.executor.live = True
+    if sys.platform == "win32":
+        # The Windows launcher searches this PC's Start menu and windows; keep
+        # the test independent of what happens to be installed on the runner.
+        from freefall.act import launch_win
+
+        monkeypatch.setattr(
+            launch_win,
+            "open_target",
+            lambda *a, **k: launch_win.OpenResult("I could not find an app or folder called 'Example'"),
+        )
     provider.chunk = len(script)  # every line is already queued when open fails
     result = asyncio.run(brain.run("fill the form"))
     assert backend.posted == []

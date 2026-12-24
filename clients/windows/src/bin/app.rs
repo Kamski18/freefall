@@ -2098,11 +2098,11 @@ mod app {
             );
             g.fill_round(pill, px(7.0) as f32, t.surface);
             let labels = ["Dry-run", "Background", "Drive", "Guide"];
-            for i in 0..4 {
+            for (i, label) in labels.iter().enumerate() {
                 let disabled = i == 2 && !s.consent;
                 let color = if disabled { t.ink3 } else { t.ink };
                 let font = if i == cur { f.f12sb } else { f.f12 };
-                g.text(labels[i], l.segs[i], font, color, 1, false, false);
+                g.text(label, l.segs[i], font, color, 1, false, false);
                 hits.push((Hit::Mode(i), l.segs[i]));
             }
             g.text(mode_note(s.mode), l.mode_note, f.f12, t.ink2, 0, true, true);
