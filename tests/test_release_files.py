@@ -91,6 +91,20 @@ def test_binary_mode_lines_are_read(tmp_path):
     assert release_files.problems(dist) == []
 
 
+def test_release_without_an_sbom_passes(tmp_path):
+    # Forks can lack the dependency graph (the SBOM endpoint 404s); the
+    # installer alone is enough for a release.
+    dist = make(tmp_path / "dist", ["Freefall-windows-x64.msi"])
+    assert release_files.problems(dist) == []
+
+
+def test_release_yml_tolerates_a_missing_dependency_graph():
+    job = (ROOT / ".github" / "workflows" / "release.yml").read_text().split("\n  release:\n", 1)[1]
+    step = job.split("- name: SBOM (SPDX, from the dependency graph)", 1)[1].split("- name: SHA256SUMS", 1)[0]
+    assert "if gh api" in step, "a 404 from the dependency graph must not fail the release"
+    assert "rm -f dist/freefall-sbom.spdx.json" in step, "leave no empty SBOM behind"
+
+
 def test_release_yml_releases_dist_only_after_the_check():
     job = (ROOT / ".github" / "workflows" / "release.yml").read_text().split("\n  release:\n", 1)[1]
     assert not re.search(r"(?<![\w/.-])assets/", job.replace("assets/ folder", "")), (
