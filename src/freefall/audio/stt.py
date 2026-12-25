@@ -3,6 +3,9 @@
   openai:<model>          OpenAI /v1/audio/transcriptions (e.g. gpt-4o-mini-transcribe)
   groq:<model>            any OpenAI-compatible transcription endpoint via base_urls
   gemini:<model>          Google Gemini generateContent with inline WAV audio
+  gemini:gemini-transcribe-live-1 (or another *transcribe-live* model)
+                          Gemini Live streaming transcription: live partials while
+                          speaking and a final transcript when the utterance ends
   whisper-local[:<model>] a Whisper server on this Mac (whisper.cpp or faster-whisper),
                           loopback only: the audio never leaves the machine (README: Voice that stays on your Mac)
   openai-compatible:<model> a local or self-hosted server; the key is optional
@@ -23,18 +26,27 @@ import asyncio
 import base64
 import io
 import ipaddress
+import json
 import math
 import re
+import ssl
 import sys
 import time
 import wave
+from contextlib import suppress
 from typing import Protocol
 
+import certifi
 import httpx
+from websockets.asyncio.client import connect
 
-from ..config import Config, split_spec
+from ..config import Config, split_spec, ws_proxy
 from ..providers._http import _safe_error_text, client
+from ..providers.gemini_live import build_ws_url
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
+from .sources import resample
+from .utterance import SILENCE_DBFS
+from .vad import rms_dbfs
 
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
@@ -240,6 +252,236 @@ class GeminiTranscription:
             reason = reasons[0] if reasons else "no candidates"
             if reason != "STOP":  # STOP with no text is silence, which the prompt asks for
                 print(f"stt: Gemini returned no text (finishReason={reason})", file=sys.stderr)
+        return text
+
+
+LIVE_STT_RATE = 16000  # gemini-transcribe-live-1 takes 16 kHz (or 8 kHz) PCM16
+LIVE_STT_SETUP_TIMEOUT_S = 10.0
+LIVE_STT_END_TIMEOUT_S = 2.0
+
+
+class GeminiTranscribeStream:
+    """One utterance streamed to the Gemini Live transcription API.
+
+    feed() queues PCM; a background task opens the WebSocket, resamples to
+    16 kHz and sends it. Interim hypotheses call `on_partial`; finish() ends
+    the stream and resolves with the final text (None on failure or no text).
+    """
+
+    def __init__(
+        self,
+        model: str,
+        api_key: str,
+        base_url: str,
+        language: str = "",
+        on_partial=None,
+    ):
+        self.model = model
+        self._key = api_key
+        self.base_url = base_url
+        self.language = language
+        self._on_partial = on_partial
+        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._finals: list[str] = []
+        self._completed = False
+        self._ending = False
+        self._failed = False
+        self._end_event = asyncio.Event()
+        self._result: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        self._task = asyncio.create_task(self._run())
+
+    def feed(self, pcm: bytes, rate: int = 24000) -> None:
+        if self._ending or not pcm or len(pcm) < 2:
+            return
+        pcm = pcm[: len(pcm) // 2 * 2]
+        if rate != LIVE_STT_RATE:
+            pcm = resample(pcm, rate, LIVE_STT_RATE)
+        if pcm:
+            self._queue.put_nowait(pcm)
+
+    def finish(self) -> asyncio.Future[str | None]:
+        if not self._ending:
+            self._ending = True
+            self._queue.put_nowait(None)
+        return self._result
+
+    async def close(self) -> None:
+        task = self._task
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        if not self._result.done():
+            self._result.set_result(None)
+
+    async def _run(self) -> None:
+        try:
+            url = build_ws_url(self.base_url)
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
+            async with connect(
+                url,
+                ssl=ssl_ctx,
+                additional_headers={"x-goog-api-key": self._key},
+                proxy=ws_proxy(url),
+                max_size=16 << 20,
+                open_timeout=LIVE_STT_SETUP_TIMEOUT_S,
+            ) as ws:
+                await ws.send(json.dumps(self._setup()))
+                await self._await_setup(ws)
+                reader = asyncio.create_task(self._read(ws))
+                try:
+                    while True:
+                        chunk = await self._queue.get()
+                        if chunk is None:
+                            await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                            if not self._completed:
+                                with suppress(TimeoutError):
+                                    await asyncio.wait_for(self._end_event.wait(), LIVE_STT_END_TIMEOUT_S)
+                            break
+                        if rms_dbfs(chunk) > SILENCE_DBFS:
+                            self._completed = False
+                            self._end_event.clear()
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "realtimeInput": {
+                                        "audio": {
+                                            "data": base64.b64encode(chunk).decode("ascii"),
+                                            "mimeType": f"audio/pcm;rate={LIVE_STT_RATE}",
+                                        }
+                                    }
+                                }
+                            )
+                        )
+                finally:
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._failed = True
+        finally:
+            if not self._result.done():
+                text = " ".join(self._finals).strip()
+                if self._failed and not self._completed:
+                    text = ""
+                self._result.set_result(text or None)
+
+    def _setup(self) -> dict:
+        return {
+            "setup": {
+                "model": self.model if self.model.startswith("models/") else f"models/{self.model}",
+                "generationConfig": {"responseModalities": ["TEXT"]},
+                "inputAudioTranscription": {"languageCodes": [self.language] if self.language else []},
+            }
+        }
+
+    async def _await_setup(self, ws) -> None:
+        try:
+            async with asyncio.timeout(LIVE_STT_SETUP_TIMEOUT_S):
+                while True:
+                    msg = self._decode(await ws.recv())
+                    if "error" in msg:
+                        raise RuntimeError("Gemini transcription setup failed")
+                    if "setupComplete" in msg or "setup_complete" in msg:
+                        return
+        except TimeoutError as exc:
+            raise RuntimeError("Gemini transcription setup timed out") from exc
+
+    @staticmethod
+    def _decode(raw) -> dict:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+
+    async def _read(self, ws) -> None:
+        try:
+            while True:
+                msg = self._decode(await ws.recv())
+                if "error" in msg:
+                    self._failed = True
+                    self._end_event.set()
+                    return
+                content = msg.get("serverContent") or msg.get("server_content") or {}
+                if not isinstance(content, dict):
+                    continue
+                interim = content.get("interimInputTranscription") or content.get("interim_input_transcription")
+                if isinstance(interim, dict):
+                    text = interim.get("text")
+                    if isinstance(text, str) and text:
+                        self._completed = False
+                        self._end_event.clear()
+                        await self._partial(text)
+                final = content.get("inputTranscription") or content.get("input_transcription")
+                if isinstance(final, dict):
+                    text = final.get("text")
+                    if isinstance(text, str) and text.strip():
+                        self._finals.append(text.strip())
+                if content.get("generationComplete") or content.get("generation_complete") or content.get("turnComplete"):
+                    self._completed = True
+                    self._end_event.set()
+                activity = msg.get("voiceActivity") or msg.get("voice_activity") or {}
+                if isinstance(activity, dict):
+                    kind = activity.get("type")
+                    if kind == "ACTIVITY_START":
+                        self._completed = False
+                        self._end_event.clear()
+                    elif kind == "ACTIVITY_END":
+                        self._completed = True
+                        self._end_event.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._failed = True
+            self._end_event.set()
+
+    async def _partial(self, text: str) -> None:
+        cb = self._on_partial
+        if cb is None:
+            return
+        try:
+            result = cb(text)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception:
+            pass  # partials are best effort; the final transcript still arrives
+
+
+class GeminiLiveTranscription:
+    """Streaming Gemini speech-to-text (`gemini-transcribe-live-1`).
+
+    Implements the batch `transcribe` too, by streaming the recording once.
+    """
+
+    def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
+        self.model = (model or "gemini-transcribe-live-1").removeprefix("models/")
+        self.name = f"gemini:{self.model}"
+        self._key = api_key
+        self.base_url = base_url
+        self.language = normalize_language(language)
+        self.last_ms = 0.0
+
+    @property
+    def key_missing(self) -> bool:
+        return not self._key
+
+    def open_stream(self, on_partial=None) -> GeminiTranscribeStream:
+        if self.key_missing:
+            raise MissingSTTKey(self.name)
+        return GeminiTranscribeStream(self.model, self._key, self.base_url, self.language, on_partial)
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        if self.key_missing:
+            raise MissingSTTKey(self.name)
+        t0 = time.perf_counter()
+        stream = self.open_stream()
+        stream.feed(pcm, rate)
+        text = await stream.finish()
+        await stream.close()
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        if text is None:
+            raise RuntimeError("Gemini live transcription failed or heard no speech")
         return text
 
 
@@ -459,5 +701,7 @@ def make_stt(spec: str, config: Config) -> STT:
     if is_local(spec):
         return LocalTranscription(spec, normalize_language(language))
     if vendor == "gemini":
+        if "transcribe-live" in model.lower():
+            return GeminiLiveTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
     raise ValueError(f"unknown STT {spec!r}")

@@ -21,7 +21,7 @@ from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, preload
 from ..audio.early import EarlyTranscriber, early_enabled
-from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
+from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, missing_key, voice_stays_local
 from ..audio.utterance import (
     clean_transcript,
     heard_speech,
@@ -343,6 +343,11 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        # Streaming speech-to-text for the push to talk / wake utterance in
+        # progress (audio/stt.py GeminiLiveTranscription). None for batch STT.
+        self.ptt_stream = None
+        self.wake_stream = None
+        self._stream_capable = None
         # Always-hearing wake mode (Windows app): kind-4 audio is cut into
         # utterances by the VAD and transcribed. Speech runs only after the
         # wake name is heard, until "stop" puts it back to waiting.
@@ -605,7 +610,25 @@ class Session:
                 self.audio_overflow = True
                 return
             self.audio.extend(payload)
-            self.feed_early(payload)
+            if self.stream_capable():
+                if self.ptt_stream is not None:
+                    self.ptt_stream.feed(payload, 24000)
+                elif heard_speech(payload, 24000):
+                    gen = self.transcript_gen
+
+                    async def on_partial(text, gen=gen):
+                        text = clean_transcript(text)
+                        if text and gen == self.transcript_gen:
+                            await self.emit("live.transcript", role="user", text=text, final=False)
+
+                    self.ptt_stream = self.open_stt_stream(on_partial)
+                    if self.ptt_stream is not None:
+                        self.ptt_stream.feed(bytes(self.audio), 24000)
+                    else:
+                        self._stream_capable = False
+                        self.feed_early(payload)
+            else:
+                self.feed_early(payload)
             return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
@@ -667,11 +690,40 @@ class Session:
         """Discard the push to talk recording so far, and its early transcription."""
         self.audio.clear()
         self.transcript_gen += 1  # a partial of the dropped audio is not shown
+        if self.ptt_stream is not None:
+            stream, self.ptt_stream = self.ptt_stream, None
+            self.close_stream(stream)
         if self.early is not None:
             self.early.cancel()
             self.early = None
 
+    def stream_capable(self) -> bool:
+        """True when the configured speech-to-text can transcribe live."""
+        if self._stream_capable is None:
+            try:
+                stt = make_stt(self.cfg.stt, self.cfg)
+                self._stream_capable = callable(getattr(stt, "open_stream", None)) and not missing_key(stt)
+            except Exception:
+                self._stream_capable = False
+        return self._stream_capable
+
+    def open_stt_stream(self, on_partial):
+        try:
+            return make_stt(self.cfg.stt, self.cfg).open_stream(on_partial)
+        except Exception:
+            return None
+
+    def close_stream(self, stream):
+        if stream is None:
+            return
+        try:
+            asyncio.get_running_loop().create_task(stream.close())
+        except RuntimeError:
+            pass  # no loop (unit tests): the stream object is garbage collected
+
     def feed_early(self, payload):
+        if self.stream_capable():
+            return  # streaming partials/final replace early batch transcription
         if self.early is None:
             try:
                 if not early_enabled(self.cfg):
@@ -760,30 +812,60 @@ class Session:
             self.wake_vad.max_utterance_s = 60.0 if self.wake_awake else 20.0
             db = rms_dbfs(chunk)
             threshold = max(self.wake_vad.min_db, self.wake_vad.noise_db + self.wake_vad.margin_db)
+            ending = None
+            started_stream = False
             for ev in self.wake_vad.feed(chunk, emit_speech=False):
                 if ev.kind == "start":
                     self.wake_voiced_s = 0.0
+                    if self.wake_stream is None and self.stream_capable():
+                        gen = self.transcript_gen
+
+                        async def on_partial(text, gen=gen):
+                            text = clean_transcript(text)
+                            if text and gen == self.transcript_gen:
+                                await self.emit("live.transcript", role="user", text=text, final=False)
+
+                        self.wake_stream = self.open_stt_stream(on_partial)
+                        if self.wake_stream is not None:
+                            started_stream = True
+                            pre = self.wake_vad.utterance()
+                            if pre:
+                                self.wake_stream.feed(pre, 24000)
                 elif ev.kind == "end":
                     self.wake_voiced_s = 0.0
+                    ending = ev.pcm
                     self.transcript_gen += 1  # drop a partial still in flight
-                    if self.wake_q is not None:
-                        self.wake_q.put_nowait(ev.pcm)
+            # The start event's utterance already includes this chunk.
+            if self.wake_stream is not None and not started_stream:
+                self.wake_stream.feed(chunk, 24000)
+            if ending is not None:
+                stream, self.wake_stream = self.wake_stream, None
+                if self.wake_q is not None:
+                    self.wake_q.put_nowait((ending, stream))
+                else:
+                    self.close_stream(stream)
             if db > threshold:
                 self.wake_voiced_s += len(chunk) / 2 / 24000
                 # Only while speech is still going on and no final is queued:
                 # a partial started over closing silence or after the end
                 # event made the final transcript wait for it (one model, one lock).
-                if self.wake_q is None or self.wake_q.empty():
+                if self.wake_stream is None and (self.wake_q is None or self.wake_q.empty()):
                     self.feed_partial(self.wake_vad.utterance, self.wake_voiced_s)
 
     async def wake_loop(self):
         while True:
-            pcm = await self.wake_q.get()
+            item = await self.wake_q.get()
             try:
-                if pcm is None:
+                if item is None:
                     await self.handle_snap()
+                elif isinstance(item, tuple):
+                    pcm, stream = item
+                    if stream is None:
+                        await self.handle_wake(pcm)
+                    else:
+                        await self.handle_wake(pcm, stream)
                 else:
-                    await self.handle_wake(pcm)
+                    await self.handle_wake(item)
             except LocalSpeechError as exc:
                 # Speech-to-text on this PC cannot run: show why, once.
                 msg = str(exc)
@@ -819,11 +901,23 @@ class Session:
         except ValueError as exc:
             log(f"snap: {exc}")
 
-    async def handle_wake(self, pcm):
+    async def handle_wake(self, pcm, stream=None):
         """One utterance from the always-on stream: wake name, request, or stop."""
         if not heard_speech(pcm, 24000):
+            if stream is not None:
+                await stream.close()
             return
-        text = clean_transcript(await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000))
+        text = None
+        if stream is not None:
+            try:
+                text = await stream.finish()
+            except Exception:
+                text = None
+            finally:
+                await stream.close()
+        if text is None:
+            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+        text = clean_transcript(text)
         if not text:
             return
         await self.emit_transcript(text)
@@ -929,7 +1023,7 @@ class Session:
         tags dropped, a stop word stops, anything else is the user's task)."""
         await self.listen(b"", transcript=text)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None):
+    async def listen(self, pcm, early=None, transcript: str | None = None, stream=None):
         try:
             failure = None
             text = transcript
@@ -939,6 +1033,17 @@ class Session:
                 text = await early.take()
                 if text is not None and self.telemetry:
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
+            if text is None and stream is not None:
+                if heard_speech(pcm, 24000):
+                    try:
+                        text = await stream.finish()
+                    except Exception:
+                        text = None
+                    finally:
+                        await stream.close()
+                else:
+                    await stream.close()
+                    text = ""
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
                 text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
@@ -1071,7 +1176,8 @@ class Session:
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+                stream, self.ptt_stream = self.ptt_stream, None
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early, stream=stream))
                 self.audio.clear()
             case "input.text.append":
                 replay = d.get("replay", False)
@@ -2048,6 +2154,16 @@ class Session:
                 self.wake_worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await self.wake_worker
+            if self.wake_q is not None:
+                while not self.wake_q.empty():
+                    item = self.wake_q.get_nowait()
+                    if isinstance(item, tuple) and item[1] is not None:
+                        await item[1].close()
+            for attr in ("ptt_stream", "wake_stream"):
+                stream = getattr(self, attr)
+                if stream is not None:
+                    setattr(self, attr, None)
+                    await stream.close()
             if self.partial_task is not None and not self.partial_task.done():
                 self.partial_task.cancel()
                 with suppress(asyncio.CancelledError):

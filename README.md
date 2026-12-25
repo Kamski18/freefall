@@ -30,7 +30,7 @@ This fork is made for everyday use on Windows. It keeps the upstream brain and p
 - **Wake mode.** The microphone stays open. Say the wake name (**jarvis** by default) or a clear command such as "open Notepad", "scroll down" or "take a screenshot". Once awake, ask in natural words. It ignores unclear speech and other languages while it waits. Say "stop" to sleep again.
 - **Animated companion.** When asleep, the Drop follows your pointer. When it hears the wake name, it docks at the top centre as a glowing sphere with a halo, orbiting sparks and a soft bounce. A speech bubble shows each reply as the words type on.
 - **Voice check.** A card in the panel shows the room noise in dB, a live microphone waveform and a verdict: **Good**, **OK**, **Noisy** or **Too noisy**. It uses the same room-noise floor as the wake detector, so you can see whether the room suits voice wake before you speak.
-- **Live transcript.** Partial words appear under the waveform while you speak. The final text replaces them when you stop. Short commands skip partial text so they stay fast.
+- **Live transcript.** With streaming speech to text, partial words appear under the waveform as you speak. The final text replaces them when you stop. Other speech-to-text models show partial words after 2 seconds of speech.
 - **Smooth answer typing.** Replies type on smoothly in the Answer card and in the companion speech bubble (up to 0.9 s for a long reply).
 - **Instant commands and screenshots.** Common requests skip the model and run at once, including full-screen screenshots to the clipboard without the Snipping Tool. In Drive mode, a copied screen region shows a growing selection outline while the pointer glides across it. See [Instant commands](#instant-commands-no-model-about-a-millisecond), [Screenshots and copy](#screenshots-and-copy) and [Planner swarm](#planner-swarm).
 - **Planner swarm.** The fast planner handles a task. If it gets stuck, repeats actions without progress or keeps failing, a stronger backup model takes over for the rest of the task. The backup runs only when needed and only if its key is set.
@@ -39,7 +39,7 @@ Freefall is a voice and screen agent that works with any model: OpenAI, Anthropi
 
 ## Install
 
-**Windows (this fork, beta).** Download `Freefall-windows-x64.msi` from [this fork's releases](https://github.com/Kamski18/freefall/releases) and run it, then follow the steps in [The Windows app: install and use](#the-windows-app-install-and-use). The MSI is not code-signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. Release notes for the current beta: [v0.3.2](docs/release-notes/v0.3.2.md).
+**Windows (this fork, beta).** Download `Freefall-windows-x64.msi` from [this fork's releases](https://github.com/Kamski18/freefall/releases) and run it, then follow the steps in [The Windows app: install and use](#the-windows-app-install-and-use). The MSI is not code-signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. Release notes for the current beta: [v0.3.3](docs/release-notes/v0.3.3.md).
 
 To build the Windows app from source instead:
 
@@ -297,18 +297,18 @@ cd app && ./scripts/test.sh                # use this rather than plain `swift t
 
 Freefall for Windows is the desktop app `freefall-windows-app` in `clients/windows`: a tray icon, a borderless panel drawn with the same colours, type and motion as the macOS app, and the Drop companion that follows your pointer.
 
-This is a beta: see the [v0.3.2 release notes](docs/release-notes/v0.3.2.md) for what is new and known limits.
+This is a beta: see the [v0.3.3 release notes](docs/release-notes/v0.3.3.md) for what is new and known limits.
 
 ### 1. What you need
 
 - Windows 10 or 11, 64-bit.
 - A model that can see screenshots: an OpenRouter key or a Google Gemini key works well (see [Use any model](#use-any-model)).
-- A speech-to-text key to talk to it: Google Gemini (`gemini:gemini-2.5-flash` is fast). You can always type instead.
+- A speech-to-text key to talk to it: Google Gemini (`gemini:gemini-transcribe-live-1` streams words as you speak). You can always type instead.
 - Python 3.11 or newer, and Rust (`cargo`) only when you build the app from source.
 
 ### 2. Install it
 
-**Option A: the installer.** Open [this fork's releases page](https://github.com/Kamski18/freefall/releases) and download `Freefall-windows-x64.msi` under **Assets** of the latest beta (`v0.3.2`). Run it and follow the setup screens. The MSI is not signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. It installs for all users in `C:\Program Files\Freefall`, puts its tools on your PATH, adds **Freefall** to the Start menu, and the Start menu entry runs the native window, which starts the bundled brain itself.
+**Option A: the installer.** Open [this fork's releases page](https://github.com/Kamski18/freefall/releases) and download `Freefall-windows-x64.msi` under **Assets** of the latest beta (`v0.3.3`). Run it and follow the setup screens. The MSI is not signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. It installs for all users in `C:\Program Files\Freefall`, puts its tools on your PATH, adds **Freefall** to the Start menu, and the Start menu entry runs the native window, which starts the bundled brain itself.
 
 **Option B: from source.** In PowerShell, in the folder where you want the code:
 
@@ -366,7 +366,7 @@ Freefall works with no config file: it plans with OpenRouter's `google/gemini-3.
 
 ```toml
 provider = "openrouter:google/gemini-3.1-flash-lite"   # the model that plans
-stt = "gemini:gemini-2.5-flash"                       # speech to text (fast)
+stt = "gemini:gemini-transcribe-live-1"               # live speech to text (partials while you speak; audio goes to Google)
 decider = "local"                                     # safety checks, offline
 drive_allowed = true                                  # lets the app switch to Drive mode
 stt_language = "en"                                   # optional: "en", "fr", "ar", ...
@@ -424,10 +424,10 @@ The panel follows the Windows light or dark theme. For testing, the environment 
 - **Standing rules.** Say "jarvis, from now on, send the email whenever I snap my finger". Freefall saves the rule in `%USERPROFILE%\.config\freefall\triggers.json`. When you snap your fingers, it starts the saved request. Sending still needs a confirmation: snap again or say "yes".
 - Hold **Ctrl+Space** from any app and speak. The status becomes **Listening**. Let go of the keys when you are done and the status becomes **Thinking**. Push to talk still works while wake mode is on.
 - The microphone stays open between talks, so the first word is not cut off.
-- Speech to text runs after you let go (about 1 second with `gemini:gemini-2.5-flash`). The text goes to the planner like a typed request. Say "stop" to stop a task, like Esc twice.
+- With streaming speech to text (`gemini:gemini-transcribe-live-1`), words show while you speak and the final text is ready quickly after you let go. Other speech-to-text models run after you let go. The text goes to the planner like a typed request. Say "stop" to stop a task, like Esc twice.
 - If nothing happens, read the note under the header and `%LOCALAPPDATA%\freefall\brain.log`. A missing speech-to-text key, or an OpenAI key without credit, shows there as an error.
 - **Voice check.** The panel shows a live waveform and the room noise level. If the verdict says **Noisy** or **Too noisy**, move closer to the microphone or lower the background sound so the wake name is heard. The room noise is the quiet floor of the last 6 seconds, and the check uses the same threshold as the wake detector.
-- **Live transcript.** While you speak, the panel shows partial words under the waveform. When you stop, the final text replaces it and the request starts. Partial text starts after 2 seconds of speech, so short commands skip it and stay fast.
+- **Live transcript.** While you speak, the panel shows partial words under the waveform. When you stop, the final text replaces it and the request starts. With streaming speech to text, partial words start as soon as you speak. Other models show partial words after 2 seconds of speech.
 - Windows Settings > Privacy & security > Microphone must allow desktop apps.
 - Set `stt_language` in the config if short requests come out in the wrong language. Leave it out to detect the language automatically.
 

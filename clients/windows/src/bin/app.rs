@@ -3969,7 +3969,7 @@ mod app {
                 extra.extend(["--provider".into(), "gemini:gemini-3.1-flash-lite".into()]);
             }
             if !has("OPENAI_API_KEY") {
-                extra.extend(["--stt".into(), "gemini:gemini-3.1-flash-lite".into()]);
+                extra.extend(["--stt".into(), "gemini:gemini-transcribe-live-1".into()]);
             }
         }
         extra.extend(["--port".into(), port.to_string()]);
