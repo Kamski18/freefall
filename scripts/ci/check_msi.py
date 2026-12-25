@@ -200,8 +200,10 @@ def problems(tables: dict[str, Table]) -> list[str]:
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        launcher = shipped.get("bin\\freefall-windows-app.exe")
+        targets = {"[installfolder]bin\\freefall-windows-app.exe"} | (
+            {f"[#{launcher}]".lower()} if launcher else set()
+        )
         entry = [
             s
             for s in tables["Shortcut"]
@@ -210,7 +212,7 @@ def problems(tables: dict[str, Table]) -> list[str]:
             and s.get("Target", "").lower() in targets
         ]
         if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+            out.append("Shortcut table: no Start menu entry Freefall running bin\\freefall-windows-app.exe")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
