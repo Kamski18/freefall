@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
 
@@ -227,8 +228,43 @@ def test_brain_exits_when_the_app_closes_its_stdin(monkeypatch):
     r, w = os.pipe()
     exit_with_app(os.fdopen(r, "rb"))
     assert not fired.wait(0.2)  # the app is still there
+    os.write(w, b"still here\n")
+    assert not fired.wait(0.2)  # data on the pipe is not the app going away
     os.close(w)  # the app went away
     assert fired.wait(2)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the stdin pipe watcher on Windows")
+def test_startup_does_not_stall_or_fail_behind_the_stdin_watch():
+    import subprocess
+
+    # A blocking stdin read in a thread froze native imports here and broke
+    # interpreter shutdown (the brain never reached listen()).
+    script = (
+        "from freefall.cli import exit_with_app\n"
+        "exit_with_app()\n"
+        "import ssl\n"
+        "ssl.create_default_context()\n"
+        "print('ok', flush=True)\n"
+    )
+    p = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        rc = p.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        pytest.fail("startup stalled behind the stdin watch")
+    finally:
+        if p.stdin:
+            p.stdin.close()
+    assert rc == 0, p.stderr.read()
+    assert p.stdout.read().strip() == "ok"
 
 
 def test_serve_parser_accepts_provider_flags():

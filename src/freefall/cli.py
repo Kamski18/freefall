@@ -1806,15 +1806,58 @@ def exit_with_app(stdin=None) -> None:
 
     stream = stdin or sys.stdin.buffer
 
+    def gone():
+        try:
+            print("app gone (stdin closed); stopping the brain", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+        os.kill(os.getpid(), signal.SIGTERM)
+
     def watch():
         try:
             while stream.read(4096):
                 pass
         except (OSError, ValueError):
             pass
-        os.kill(os.getpid(), signal.SIGTERM)
+        gone()
 
-    threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
+    def watch_windows():
+        # A blocking stdin read in a thread freezes the brain's native imports
+        # (numpy, ssl) on Windows, so the server never listens. Poll the pipe
+        # instead: PeekNamedPipe returns at once and reports a closed app.
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        fd = stream.fileno()
+        handle = msvcrt.get_osfhandle(fd)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetFileType.argtypes = [wintypes.HANDLE]
+        k32.GetFileType.restype = wintypes.DWORD
+        if k32.GetFileType(handle) != 3:  # FILE_TYPE_PIPE
+            return  # a console or file, not the app's pipe
+        k32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,  # lpBytesRead (unused: no buffer peeked)
+            ctypes.POINTER(wintypes.DWORD),  # lpTotalBytesAvail
+            ctypes.c_void_p,  # lpBytesLeftThisMessage
+        ]
+        k32.PeekNamedPipe.restype = wintypes.BOOL
+        available = wintypes.DWORD(0)
+        while k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+            if available.value:
+                try:
+                    if not os.read(fd, min(available.value, 4096)):
+                        break
+                except OSError:
+                    break
+            time.sleep(0.2)
+        gone()
+
+    target = watch_windows if sys.platform == "win32" else watch
+    threading.Thread(target=target, name="exit-with-app", daemon=True).start()
 
 
 def cmd_serve(args):

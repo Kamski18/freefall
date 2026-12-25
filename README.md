@@ -39,7 +39,7 @@ Freefall is a voice and screen agent that works with any model: OpenAI, Anthropi
 
 ## Install
 
-**Windows (this fork, beta).** Download `Freefall-windows-x64.msi` from [this fork's releases](https://github.com/Kamski18/freefall/releases) and run it, then follow the steps in [The Windows app: install and use](#the-windows-app-install-and-use). The MSI is not code-signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. Release notes for the current beta: [v0.3.0-beta.1](docs/release-notes/v0.3.0-beta.1.md).
+**Windows (this fork, beta).** Download `Freefall-windows-x64.msi` from [this fork's releases](https://github.com/Kamski18/freefall/releases) and run it, then follow the steps in [The Windows app: install and use](#the-windows-app-install-and-use). The MSI is not code-signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. Release notes for the current beta: [v0.3.2](docs/release-notes/v0.3.2.md).
 
 To build the Windows app from source instead:
 
@@ -297,7 +297,7 @@ cd app && ./scripts/test.sh                # use this rather than plain `swift t
 
 Freefall for Windows is the desktop app `freefall-windows-app` in `clients/windows`: a tray icon, a borderless panel drawn with the same colours, type and motion as the macOS app, and the Drop companion that follows your pointer.
 
-This is a beta: see the [v0.3.0-beta.1 release notes](docs/release-notes/v0.3.0-beta.1.md) for what is new and known limits.
+This is a beta: see the [v0.3.2 release notes](docs/release-notes/v0.3.2.md) for what is new and known limits.
 
 ### 1. What you need
 
@@ -308,7 +308,7 @@ This is a beta: see the [v0.3.0-beta.1 release notes](docs/release-notes/v0.3.0-
 
 ### 2. Install it
 
-**Option A: the installer.** Open [this fork's releases page](https://github.com/Kamski18/freefall/releases) and download `Freefall-windows-x64.msi` under **Assets** of the latest beta (`v0.3.0-beta.1`). Run it and follow the setup screens. The MSI is not signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. It installs for all users in `C:\Program Files\Freefall`, puts its tools on your PATH, adds **Freefall** to the Start menu, and the Start menu entry runs the native window, which starts the bundled brain itself.
+**Option A: the installer.** Open [this fork's releases page](https://github.com/Kamski18/freefall/releases) and download `Freefall-windows-x64.msi` under **Assets** of the latest beta (`v0.3.2`). Run it and follow the setup screens. The MSI is not signed yet, so Windows SmartScreen may warn you: click **More info** then **Run anyway**. It installs for all users in `C:\Program Files\Freefall`, puts its tools on your PATH, adds **Freefall** to the Start menu, and the Start menu entry runs the native window, which starts the bundled brain itself.
 
 **Option B: from source.** In PowerShell, in the folder where you want the code:
 
@@ -378,7 +378,7 @@ Restart the app after you change this file. Without an `stt` line, Freefall uses
 ### 5. Start the app and give it a task
 
 1. Start `freefall-windows-app` (or **Freefall** from the Start menu). The panel opens, a tray icon appears at the taskbar corner, and a small Drop follows your pointer.
-2. The app starts the brain itself (the `freefall serve` process, with no console window) when nothing answers on `127.0.0.1:8765`. The header dot turns green and says **Ready**. The brain log is `%LOCALAPPDATA%\freefall\brain.log`.
+2. The app starts the brain itself (the `freefall serve` process, with no console window) when nothing answers on `127.0.0.1:8765`, or on the next free port when another Freefall's brain holds it. The header dot turns green and says **Ready**. The brain log is `%LOCALAPPDATA%\freefall\brain.log`; the app log (launches, brain starts, connection failures) is `%LOCALAPPDATA%\freefall\app.log`.
 3. Pick a mode at the top of the panel (see the table below). **Drive** is the default: it uses your real mouse and keyboard and does any task, with no permission prompts. **Dry-run** shows what it would do and clicks nothing. **Background** needs a target app name, for example `chrome` or `notepad`; a field appears under the mode buttons.
 4. Give the task: type it in the **Ask** field and press **Enter**, or hold **Ctrl+Space** from any app, say what you want, and let go. You can also say **jarvis** and then your request, or say a clear command such as "take a screenshot". For example: "open my calendar and show me what is important" or "read the MAT group on Telegram in Chrome and tell me what is upcoming due".
 5. Watch the **Now** card in the panel. Each step appears as it runs, with a check or a cross, and the timer shows how long it has taken. The Drop shows a pill with the state word (**Thinking**, **Working**, ...) and a stop button.
@@ -518,7 +518,7 @@ freefall replay runs\                                    # timing table of the l
 
 ### If something goes wrong
 
-- The header says **Not reachable** or **Connecting**: start the brain by hand with `freefall serve` in a terminal and read its output, or check `%LOCALAPPDATA%\freefall\brain.log`.
+- The header says **Not reachable** or **Connecting**: the note under it shows the error and where the logs are. Check `%LOCALAPPDATA%\freefall\app.log` (launches, brain starts, connection failures) and `%LOCALAPPDATA%\freefall\brain.log` (the brain's output).
 - A task fails at once with a key error: check `freefall doctor` and that you opened a new terminal after `setx`.
 - Voice does nothing: check `stt` in the config file, the key, and the microphone permission in Windows Settings. Try typing the same request to see whether the planner works.
 - Clicking **Drive** makes the session close: add `drive_allowed = true` to `%USERPROFILE%\.config\freefall\config.toml`, then restart the app.

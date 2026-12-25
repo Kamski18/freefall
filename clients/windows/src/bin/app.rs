@@ -3899,9 +3899,55 @@ mod app {
         out
     }
 
-    fn start_brain(owner_token: &str) -> Option<Child> {
-        let exe = std::env::current_exe().ok()?;
-        let dir = exe.parent()?;
+    /// Where app.log and brain.log live: `%LOCALAPPDATA%\Freefall`.
+    fn log_dir() -> Option<PathBuf> {
+        let d = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Freefall");
+        let _ = std::fs::create_dir_all(&d);
+        Some(d)
+    }
+
+    /// Append one timestamped line to `%LOCALAPPDATA%\Freefall\app.log`. The
+    /// window has no console, so launches, spawns, connection failures and
+    /// brain exits are written here to be read (and attached to bug reports).
+    fn app_log(line: &str) {
+        use std::io::Write;
+        let Some(dir) = log_dir() else { return };
+        // SAFETY: GetLocalTime takes no pointers and fills the struct.
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let stamp = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        );
+        if let std::result::Result::Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("app.log"))
+        {
+            let _ = writeln!(f, "[{stamp}] {line}");
+        }
+    }
+
+    /// The panel note for a failure: the real error plus where its logs are.
+    fn error_note(error: &str) -> String {
+        format!("{error} (logs: %LOCALAPPDATA%\\Freefall\\app.log, brain.log)")
+    }
+
+    /// The first loopback port in `first..=last` nothing is listening on.
+    fn free_port_in(first: u16, last: u16) -> Option<u16> {
+        (first..=last).find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+    }
+
+    fn free_brain_port() -> Option<u16> {
+        free_port_in(8765, 8765 + freefall_client_core::owner::MORE_PORTS)
+    }
+
+    /// The command that starts the brain on `port`: a sibling `freefall.exe`,
+    /// the MSI's `freefall-brain.cmd`, a checkout's `.venv`, or `freefall` on
+    /// PATH. Its stdin is a pipe only this process holds open, so the brain
+    /// stops when the app does (even force-killed); its output goes to brain.log.
+    fn brain_proc(owner_token: &str, port: u16) -> Result<Proc, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot find this app's path: {e}"))?;
+        let dir = exe.parent().ok_or("this app's path has no folder")?;
         // The brain defaults to OpenRouter for planning and OpenAI for voice.
         // With only a Gemini key set, point both at Gemini instead.
         let has = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
@@ -3917,15 +3963,16 @@ mod app {
             || std::env::current_dir()
                 .map(|d| d.join("freefall.toml").exists())
                 .unwrap_or(false);
-        let mut extra: Vec<&str> = Vec::new();
+        let mut extra: Vec<String> = Vec::new();
         if !configured && (has("GEMINI_API_KEY") || has("GOOGLE_API_KEY")) {
             if !has("OPENROUTER_API_KEY") {
-                extra.extend(["--provider", "gemini:gemini-3.1-flash-lite"]);
+                extra.extend(["--provider".into(), "gemini:gemini-3.1-flash-lite".into()]);
             }
             if !has("OPENAI_API_KEY") {
-                extra.extend(["--stt", "gemini:gemini-3.1-flash-lite"]);
+                extra.extend(["--stt".into(), "gemini:gemini-3.1-flash-lite".into()]);
             }
         }
+        extra.extend(["--port".into(), port.to_string()]);
         let mut proc = if dir.join("freefall.exe").exists() {
             let mut p = Proc::new(dir.join("freefall.exe"));
             p.arg("serve").args(&extra);
@@ -3955,10 +4002,10 @@ mod app {
         // No console window for the brain the window starts. The token is
         // read once and removed from the environment by the brain.
         proc.env("FREEFALL_OWNER_TOKEN", owner_token);
+        proc.env("FREEFALL_EXIT_WITH_APP", "1");
+        proc.stdin(Stdio::piped());
         proc.creation_flags(0x0800_0000);
-        let log_dir = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Freefall"));
-        if let Some(d) = &log_dir {
-            let _ = std::fs::create_dir_all(d);
+        if let Some(d) = log_dir() {
             if let std::result::Result::Ok(f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -3969,7 +4016,41 @@ mod app {
                 }
             }
         }
-        proc.spawn().ok()
+        std::result::Result::Ok(proc)
+    }
+
+    /// Start this app's own brain on the first free loopback port with a fresh
+    /// owner token. The stdin pipe stays in `brain_child`, so it exits with us.
+    fn start_own_brain(
+        brain_child: &mut Option<Child>,
+        owner_token: &mut Option<String>,
+        brain_url: &mut String,
+    ) -> Result<(), String> {
+        let port = free_brain_port().ok_or("no free local port for the brain (8765 to 8775 are all in use)")?;
+        let token = new_owner_token();
+        let mut proc = brain_proc(&token, port)?;
+        let cmd = format!(
+            "{} {}",
+            proc.get_program().to_string_lossy(),
+            proc.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        match proc.spawn() {
+            std::result::Result::Ok(child) => {
+                app_log(&format!("brain started: pid={} port={port} command={cmd}", child.id()));
+                *brain_url = format!("ws://127.0.0.1:{port}/v1/session");
+                *owner_token = Some(token);
+                *brain_child = Some(child);
+                std::result::Result::Ok(())
+            }
+            Err(e) => {
+                let msg = format!("cannot start the brain ({cmd}): {e}");
+                app_log(&msg);
+                Err(msg)
+            }
+        }
     }
 
     // ----------------------------------------------------------------- memory
@@ -4269,12 +4350,20 @@ mod app {
             return;
         }
         let mut brain_child: Option<Child> = None;
-        let mut brain_started = false;
         let mut owner_token: Option<String> = None;
+        let mut brain_url = DEFAULT_BRAIN_URL.to_string();
+        // Whether the next connect needs our own brain started first.
+        let mut need_brain = false;
+        // Earliest time to try spawning again (slows a brain that dies at once).
+        let mut spawn_after = Instant::now();
+        let mut spawn_error: Option<String> = None;
+        let mut last_connect_log: Option<(String, Instant)> = None;
         let mut quit = false;
         let mut mem = Memory::load();
+        app_log(&format!("session worker starting (app pid {})", std::process::id()));
         'outer: loop {
-            // Connect; start the brain once if it is not running yet.
+            // Connect to the brain at the default URL if one answers (a brain
+            // started by hand), else to our own brain on the first free port.
             let connect_start = Instant::now();
             let transport = loop {
                 while let std::result::Result::Ok(cmd) = rx.try_recv() {
@@ -4291,19 +4380,70 @@ mod app {
                         Cmd::WakeName(n) => wake_name = n,
                     }
                 }
-                match WsTransport::connect(DEFAULT_BRAIN_URL, Duration::from_secs(2)) {
-                    std::result::Result::Ok(t) => break t,
+                // The brain we started has stopped: say so and start another.
+                if let Some(status) = brain_child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+                    app_log(&format!("brain exited ({status})"));
+                    brain_child = None;
+                    owner_token = None;
+                    brain_url = DEFAULT_BRAIN_URL.to_string();
+                    need_brain = true;
+                    lock_refresh(&shared, hwnd, |s| {
+                        s.status = "Connecting".into();
+                        s.tone = Tone::Bad;
+                        s.awake = false;
+                        s.note = Some(error_note(&format!("brain exited ({status})")));
+                    });
+                }
+                if need_brain && Instant::now() >= spawn_after {
+                    spawn_after = Instant::now() + Duration::from_secs(2);
+                    match start_own_brain(&mut brain_child, &mut owner_token, &mut brain_url) {
+                        std::result::Result::Ok(()) => {
+                            need_brain = false;
+                            spawn_error = None;
+                        }
+                        Err(e) => {
+                            app_log(&e);
+                            spawn_error = Some(e);
+                        }
+                    }
+                }
+                if need_brain {
+                    // The last spawn failed, or a retry is waiting out spawn_after.
+                    if let Some(e) = spawn_error.as_deref() {
+                        lock_refresh(&shared, hwnd, |s| {
+                            s.status = "Not reachable".into();
+                            s.tone = Tone::Bad;
+                            s.awake = false;
+                            s.note = Some(error_note(e));
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(600));
+                    continue;
+                }
+                match WsTransport::connect(&brain_url, Duration::from_secs(2)) {
+                    std::result::Result::Ok(t) => {
+                        last_connect_log = None;
+                        break t;
+                    }
                     Err(e) => {
-                        if !brain_started {
-                            brain_started = true;
-                            let token = new_owner_token();
-                            owner_token = Some(token.clone());
-                            brain_child = start_brain(&token);
+                        if brain_child.is_none() && owner_token.is_none() {
+                            // Nothing answers at 8765: start our own brain on a
+                            // free port (8765 itself when it is free).
+                            need_brain = true;
+                            continue;
+                        }
+                        let log_line = format!("connect {brain_url}: {e}");
+                        let repeated = last_connect_log
+                            .as_ref()
+                            .is_some_and(|(m, t)| *m == log_line && t.elapsed() < Duration::from_secs(10));
+                        if !repeated {
+                            app_log(&log_line);
+                            last_connect_log = Some((log_line, Instant::now()));
                         }
                         let note = if connect_start.elapsed() > Duration::from_secs(8) {
-                            "Not reachable. Start the brain with `freefall serve` in a terminal; this window connects by itself.".to_string()
+                            error_note(&format!("Not reachable at {brain_url}: {e}"))
                         } else {
-                            format!("Connecting to the brain… ({e})")
+                            format!("Connecting to the brain at {brain_url}… ({e})")
                         };
                         lock_refresh(&shared, hwnd, |s| {
                             s.status = "Connecting".into();
@@ -4378,8 +4518,14 @@ mod app {
             let mut c = Client::new(cfg, transport, backends);
             c.set_user_monitor(Box::new(move || monitor.drain()));
             if let Err(e) = c.start(Duration::from_secs(5)) {
+                app_log(&format!("session start failed on {brain_url}: {e}"));
+                if owner_token.is_none() {
+                    // A brain this app did not start refused the session (for
+                    // example another launch's owner-only brain): use our own.
+                    need_brain = true;
+                }
                 lock_refresh(&shared, hwnd, |s| {
-                    s.note = Some(e);
+                    s.note = Some(error_note(&e));
                     s.tone = Tone::Bad;
                     s.awake = false;
                     s.status = "Not reachable".into();
@@ -4387,6 +4533,7 @@ mod app {
                 std::thread::sleep(Duration::from_millis(600));
                 continue 'outer;
             }
+            app_log(&format!("session ready at {brain_url}"));
             let _ = c.capture_once();
             // Task ids restart per brain session; send what this PC remembers.
             mem.reset_session();
@@ -4481,8 +4628,9 @@ mod app {
                     }
                     std::result::Result::Ok(None) => {}
                     Err(e) => {
+                        app_log(&format!("session error on {brain_url}: {e}"));
                         lock_refresh(&shared, hwnd, |s| {
-                            s.note = Some(e);
+                            s.note = Some(error_note(&e));
                             s.tone = Tone::Bad;
                             s.awake = false;
                             s.status = "Connecting".into();
@@ -4542,6 +4690,7 @@ mod app {
             }
         }
         if let Some(mut child) = brain_child.take() {
+            app_log(&format!("stopping brain pid={}", child.id()));
             // Kill the whole tree: on Windows killing only the launcher
             // (freefall.exe) would leave its Python brain running.
             let pid = child.id().to_string();
@@ -4553,6 +4702,7 @@ mod app {
                 .status();
             let _ = child.wait();
         }
+        app_log("session worker stopped");
     }
 
     /// The message `--quit` posts to the running window.
@@ -4611,9 +4761,17 @@ mod app {
         let mut target = String::new();
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|a| a == "--quit") {
+            app_log("--quit: stopping running Freefall instances");
             quit_all();
             return;
         }
+        app_log(&format!(
+            "app launched: pid={} exe={}",
+            std::process::id(),
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ));
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
@@ -5114,6 +5272,35 @@ mod app {
             assert_eq!(wave_bar(&full, 0, full.len(), 1.0), Some(0.4));
             assert_eq!(wave_bar(&full, 3, full.len(), 0.0), Some(0.8));
             assert_eq!(wave_bar(&full, 3, full.len(), 1.0), Some(0.8));
+        }
+
+        #[test]
+        fn a_busy_brain_port_is_skipped_for_the_next_free_one() {
+            let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = held.local_addr().unwrap().port();
+            let last = port.saturating_add(50);
+            let picked = free_port_in(port, last);
+            assert_ne!(picked, Some(port), "an occupied port is never picked");
+            if last > port {
+                assert!(picked.is_some(), "a free port in {port}..={last} is picked");
+            }
+        }
+
+        #[test]
+        fn the_brain_gets_its_port_and_exits_with_the_app() {
+            let cmd = brain_proc(&"a".repeat(64), 8766).unwrap();
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.iter().any(|a| a == "serve"), "{args:?}");
+            assert!(args.windows(2).any(|w| w[0] == "--port" && w[1] == "8766"), "{args:?}");
+            let envs: Vec<(String, String)> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+                .collect();
+            assert!(
+                envs.iter().any(|(k, v)| k == "FREEFALL_EXIT_WITH_APP" && v == "1"),
+                "{envs:?}"
+            );
+            assert!(envs.iter().any(|(k, _)| k == "FREEFALL_OWNER_TOKEN"), "{envs:?}");
         }
     }
 }
