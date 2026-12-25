@@ -60,7 +60,7 @@ def collect(provider, **kw):
 def install_sse(monkeypatch, module, responses):
     calls = []
 
-    async def fake(url, *, headers, payload, timing=None, base_url=""):
+    async def fake(url, *, headers, payload, timing=None, base_url="", model_spec=None):
         calls.append(dict(payload))
         item = responses.pop(0)
         if isinstance(item, Exception):

@@ -41,6 +41,9 @@ pub enum PlannedEvent {
     MouseUp {
         button: Button,
     },
+    /// Wheel lines, positive up and left (CGEvent's sign, as the macOS
+    /// client and the Python planner): `plan` turns the protocol's screenshot
+    /// pixels (DY > 0 down, DX > 0 right) into these with [`scroll_lines`].
     Scroll {
         dx: i64,
         dy: i64,
@@ -189,7 +192,6 @@ pub fn glide(from: (f64, f64), to: (f64, f64), steps: usize) -> Vec<(f64, f64)> 
         })
         .collect()
 }
-
 /// Screenshot pixels per scroll line: the macOS client's
 /// `EventPlan.scrollPxPerLine` and the Python planner's `SCROLL_PX_PER_LINE`.
 pub const SCROLL_PX_PER_LINE: i64 = 40;
@@ -304,6 +306,35 @@ mod tests {
         assert_eq!(h.release_events(), [PlannedEvent::MouseUp { button: Button::Left }]);
         h.apply(&PlannedEvent::MouseUp { button: Button::Left });
         assert!(h.let_go_events().is_empty());
+    }
+
+    #[test]
+    fn scroll_pixels_become_signed_lines_like_the_other_planners() {
+        // Public #322: the protocol's DX/DY are screenshot pixels (DY > 0
+        // down), and every client wants wheel lines, positive up and left.
+        for (dx, dy, lines_x, lines_y) in [
+            (0, 360, 0, -9), // "scroll down": three notches of 120 px
+            (120, -5, -3, 1),
+            (-1, 0, 1, 0),
+            (59, -60, -1, 2),
+            (100, -100, -2, 2), // half lines round to even, as in the Python planner
+        ] {
+            let line = Line::Scroll { x: 0, y: 0, dx, dy };
+            assert_eq!(
+                plan(&line, &MAP).unwrap(),
+                [
+                    PlannedEvent::MouseMove { x: 100.25, y: 50.25 },
+                    PlannedEvent::Scroll {
+                        dx: lines_x,
+                        dy: lines_y
+                    },
+                ]
+            );
+        }
+        // The frame scale does not change the distance: lines, not pixels.
+        assert_eq!(scroll_lines(0), 0);
+        assert!(scroll_lines(i64::MIN) > 0);
+        assert!(scroll_lines(i64::MAX) < 0);
     }
 
     #[test]

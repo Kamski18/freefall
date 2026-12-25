@@ -57,6 +57,8 @@ def _drop_rejected_field(payload: dict, exc: ProviderError) -> bool:
     if exc.status != 400:
         return False
     message = str(exc).lower()
+    if "reasoning is mandatory" in message:
+        return False  # OpenRouterProvider retries with reasoning itself
     if "max_completion_tokens" in message and "max_completion_tokens" in payload:
         value = payload.pop("max_completion_tokens")
         payload.setdefault("max_tokens", min(value, 4096) if isinstance(value, int) else 4096)
@@ -160,6 +162,7 @@ class OpenAICompatibleProvider:
                     payload=payload,
                     timing=self.timing,
                     base_url=self.base_url,
+                    model_spec=self.name,
                 ):
                     if "error" in ev:
                         err = ev["error"]
